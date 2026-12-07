@@ -48,8 +48,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     let cancelled = false;
 
     async function authenticate() {
+      let stage = "sdk_import";
+
       try {
         const { default: WebApp } = await import("@twa-dev/sdk");
+        stage = "sdk_initialization";
         WebApp.ready();
         const initData = WebApp.initData;
 
@@ -58,6 +61,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           WebApp.setHeaderColor("#09090b");
           WebApp.setBackgroundColor("#09090b");
 
+          stage = "telegram_auth_request";
           const response = await fetch("/api/auth/telegram", {
             method: "POST",
             credentials: "same-origin",
@@ -65,11 +69,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             body: JSON.stringify({ initData }),
           });
           if (!response.ok) {
+            console.warn("[auth] Telegram auth endpoint returned an error.", {
+              status: response.status,
+            });
             throw new Error(
               await getApiError(response, "Не удалось войти через Telegram."),
             );
           }
         } else if (process.env.NODE_ENV !== "production") {
+          stage = "development_auth_request";
           const response = await fetch("/api/auth/dev", {
             method: "POST",
             credentials: "same-origin",
@@ -80,11 +88,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             );
           }
         } else {
+          console.warn("[auth] Telegram initData is unavailable.", {
+            reason: "missing_init_data",
+            platform: WebApp.platform || "unknown",
+            sdkVersion: WebApp.version || "unknown",
+            hasTelegramWebviewProxy: "TelegramWebviewProxy" in window,
+          });
           throw new Error(
             "Не получены данные Telegram. Откройте D3cka через Telegram.",
           );
         }
 
+        stage = "session_check";
         const sessionResponse = await fetch("/api/auth/me", {
           credentials: "same-origin",
           cache: "no-store",
@@ -123,6 +138,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           setAuthStatus("authenticated");
         }
       } catch (reason) {
+        console.error("[auth] Authentication flow failed.", {
+          stage,
+          errorName:
+            reason instanceof Error &&
+            /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(reason.name)
+              ? reason.name
+              : "UnknownError",
+        });
         if (!cancelled) {
           setAuthError(
             reason instanceof Error
