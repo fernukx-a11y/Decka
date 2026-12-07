@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { Users, Zap, LoaderCircle } from "lucide-react";
 import type { GameDefinition } from "@/lib/games";
+import { useAppAuth } from "@/components/app-shell";
 
 type MatchmakingResult = {
   status: "queued" | "matched" | "cancelled" | "expired";
@@ -19,17 +20,21 @@ async function getApiError(response: Response, fallback: string) {
 }
 
 export function GameModeMenu({ game }: { game: GameDefinition }) {
+  const { status: authStatus, error: authError } = useAppAuth();
+  const isAuthenticated = authStatus === "authenticated";
   const [searching, setSearching] = useState(false);
   const [queueId, setQueueId] = useState<string | null>(null);
   const [roomId, setRoomId] = useState<string | null>(null);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    if (!searching || !queueId) return;
+    if (!isAuthenticated || !searching || !queueId) return;
 
     const timer = window.setInterval(async () => {
       try {
-        const response = await fetch(`/api/matchmaking/${queueId}`);
+        const response = await fetch(`/api/matchmaking/${queueId}`, {
+          credentials: "same-origin",
+        });
         if (!response.ok) {
           throw new Error(
             await getApiError(response, "Не удалось проверить поиск соперника."),
@@ -57,9 +62,14 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
     }, 1000);
 
     return () => window.clearInterval(timer);
-  }, [queueId, searching]);
+  }, [isAuthenticated, queueId, searching]);
 
   async function startQuickSearch() {
+    if (!isAuthenticated) {
+      setError(authError || "Войдите в аккаунт, чтобы начать игру.");
+      return;
+    }
+
     setError("");
     setRoomId(null);
     setQueueId(null);
@@ -68,6 +78,7 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
     try {
       const response = await fetch("/api/matchmaking", {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           game: game.slug,
@@ -94,10 +105,11 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
   }
 
   async function cancelSearch() {
-    if (queueId) {
+    if (queueId && isAuthenticated) {
       try {
         const response = await fetch(`/api/matchmaking/${queueId}`, {
           method: "DELETE",
+          credentials: "same-origin",
         });
         const data = (await response.json()) as MatchmakingResult;
         if (!response.ok) {
@@ -118,10 +130,16 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
   }
 
   async function createPrivateRoom() {
+    if (!isAuthenticated) {
+      setError(authError || "Войдите в аккаунт, чтобы создать комнату.");
+      return;
+    }
+
     setError("");
     try {
       const response = await fetch("/api/rooms", {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           game: game.slug,
@@ -169,7 +187,12 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
       </div>
 
       <div className="mode-grid">
-        <button className="mode-card" type="button" onClick={startQuickSearch}>
+        <button
+          className="mode-card"
+          type="button"
+          onClick={startQuickSearch}
+          disabled={!isAuthenticated}
+        >
           <span className="mode-icon">
             {searching ? (
               <LoaderCircle className="spin" size={24} />
@@ -204,6 +227,7 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
           className="mode-card"
           type="button"
           onClick={createPrivateRoom}
+          disabled={!isAuthenticated}
         >
           <span className="mode-icon">
             <Users size={24} />
@@ -216,6 +240,14 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
         </button>
       </div>
 
+      {authStatus === "loading" && (
+        <p className="eyebrow">Проверяем авторизацию...</p>
+      )}
+      {authStatus === "unauthenticated" && (
+        <p className="form-error">
+          {authError || "Не удалось подтвердить сессию. Откройте D3cka через Telegram."}
+        </p>
+      )}
       {error && <p className="form-error">{error}</p>}
     </section>
   );

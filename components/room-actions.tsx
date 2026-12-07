@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { Check, Copy, LoaderCircle } from "lucide-react";
 import { useRouter } from "next/navigation";
+import { useAppAuth } from "@/components/app-shell";
 
 export function CopyRoomLinkButton() {
   const [copied, setCopied] = useState(false);
@@ -36,15 +37,23 @@ export function CopyRoomLinkButton() {
 
 export function JoinRoomButton({ roomId }: { roomId: string }) {
   const router = useRouter();
+  const { status, error: authError } = useAppAuth();
+  const isAuthenticated = status === "authenticated";
   const [joining, setJoining] = useState(false);
   const [error, setError] = useState("");
 
   async function joinRoom() {
+    if (!isAuthenticated) {
+      setError(authError || "Войдите в аккаунт, чтобы подключиться к комнате.");
+      return;
+    }
+
     setJoining(true);
     setError("");
     try {
       const response = await fetch(`/api/rooms/${roomId}/join`, {
         method: "POST",
+        credentials: "same-origin",
       });
       const data = (await response.json()) as { error?: string };
       if (!response.ok) {
@@ -68,7 +77,7 @@ export function JoinRoomButton({ roomId }: { roomId: string }) {
         className="primary-action room-join-action"
         type="button"
         onClick={joinRoom}
-        disabled={joining}
+        disabled={joining || !isAuthenticated}
       >
         {joining && <LoaderCircle className="spin" size={16} />}
         {joining ? "Подключение..." : "Войти в комнату"}
