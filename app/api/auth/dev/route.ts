@@ -10,7 +10,7 @@ export async function POST() {
     );
   }
 
-  const user = getOrCreateDevUser();
+  const user = await getOrCreateDevUser();
   const response = NextResponse.json({
     user: {
       id: user.id,

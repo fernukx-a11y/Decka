@@ -31,7 +31,7 @@ export async function POST(request: Request) {
     );
   }
 
-  const user = upsertTelegramUser(verified.user);
+  const user = await upsertTelegramUser(verified.user);
   const response = NextResponse.json({
     user: {
       id: user.id,

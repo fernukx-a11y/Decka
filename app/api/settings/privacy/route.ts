@@ -21,7 +21,7 @@ export async function PATCH(request: Request) {
       : {}),
   };
 
-  const user = updatePrivacy(userId, privacy);
+  const user = await updatePrivacy(userId, privacy);
   if (!user) {
     return NextResponse.json({ error: "User not found." }, { status: 404 });
   }

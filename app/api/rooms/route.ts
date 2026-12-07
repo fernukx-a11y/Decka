@@ -1,13 +1,16 @@
 import { NextResponse } from "next/server";
-import { randomUUID } from "node:crypto";
-import { getRoomStore } from "@/lib/room-store";
+import { createRoom } from "@/lib/room-store";
 import { getSessionUserId } from "@/lib/session";
 
 export async function POST(request: Request) {
-  const body = await request.json();
   const sessionUserId = await getSessionUserId();
   if (!sessionUserId) {
     return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
+  }
+
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== "object") {
+    return NextResponse.json({ error: "Invalid request body." }, { status: 400 });
   }
 
   if (body.game !== "durak" || body.mode !== "1v1") {
@@ -17,17 +20,18 @@ export async function POST(request: Request) {
     );
   }
 
-  const id = randomUUID().slice(0, 8).toUpperCase();
-  const room = {
-    id,
-    game: body.game,
-    mode: "1v1" as const,
-    private: body.private === true,
-    playerIds: [sessionUserId],
-    status: "waiting" as const,
-    createdAt: Date.now(),
-  };
-
-  getRoomStore().rooms.set(id, room);
-  return NextResponse.json(room, { status: 201 });
+  try {
+    const room = await createRoom({
+      game: body.game,
+      private: body.private === true,
+      playerId: sessionUserId,
+    });
+    return NextResponse.json(room, { status: 201 });
+  } catch (error) {
+    console.error("Room creation failed.", error);
+    return NextResponse.json(
+      { error: "Room creation failed. Please try again." },
+      { status: 503 },
+    );
+  }
 }

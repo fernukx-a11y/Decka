@@ -8,7 +8,7 @@ export async function GET(
 ) {
   const { id } = await params;
   const viewerId = await getSessionUserId();
-  const profile = getPublicProfile(id, viewerId);
+  const profile = await getPublicProfile(id, viewerId);
 
   if (!profile) {
     return NextResponse.json({ error: "Profile not found." }, { status: 404 });

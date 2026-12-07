@@ -1,8 +1,9 @@
-import { ArrowLeft, Copy, ShieldCheck, Users } from "lucide-react";
+import { ArrowLeft, ShieldCheck, Users } from "lucide-react";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getRoomStore } from "@/lib/room-store";
-import { getUserById } from "@/lib/user-store";
+import { getRoomById, getRoomPlayers } from "@/lib/room-store";
+import { getSessionUserId } from "@/lib/session";
+import { CopyRoomLinkButton, JoinRoomButton } from "@/components/room-actions";
 
 export default async function RoomPage({
   params,
@@ -10,16 +11,15 @@ export default async function RoomPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = await params;
-  const room = getRoomStore().rooms.get(id);
+  const [room, viewerId] = await Promise.all([
+    getRoomById(id),
+    getSessionUserId(),
+  ]);
   if (!room) notFound();
-  const firstPlayer = getUserById(room.playerIds[0]);
-  const secondPlayer = room.playerIds[1] ? getUserById(room.playerIds[1]) : null;
-  const firstName = firstPlayer
-    ? [firstPlayer.firstName, firstPlayer.lastName].filter(Boolean).join(" ")
-    : "Игрок";
-  const secondName = secondPlayer
-    ? [secondPlayer.firstName, secondPlayer.lastName].filter(Boolean).join(" ")
-    : "Свободное место";
+  const players = await getRoomPlayers(room.id);
+  const firstPlayer = players[0];
+  const secondPlayer = players[1];
+  const isPlayer = viewerId ? room.playerIds.includes(viewerId) : false;
 
   return (
     <div className="page room-page">
@@ -42,9 +42,7 @@ export default async function RoomPage({
         <div className="room-code">
           <span>Код комнаты</span>
           <strong>{room.id}</strong>
-          <button type="button" aria-label="Скопировать код" title="Скопировать код">
-            <Copy size={18} />
-          </button>
+          <CopyRoomLinkButton />
         </div>
 
         <div className="players-grid">
@@ -53,9 +51,15 @@ export default async function RoomPage({
               // eslint-disable-next-line @next/next/no-img-element
               <img className="slot-avatar" src={firstPlayer.photoUrl} alt="" />
             ) : (
-              <div className="slot-avatar">{firstName[0] || "Я"}</div>
+              <div className="slot-avatar">{firstPlayer?.firstName[0] || "И"}</div>
             )}
-            <Link href={`/profile/${firstPlayer?.id || ""}`}><strong>{firstName}</strong></Link>
+            {firstPlayer && (
+              <Link href={`/profile/${firstPlayer.id}`}>
+                <strong>
+                  {[firstPlayer.firstName, firstPlayer.lastName].filter(Boolean).join(" ")}
+                </strong>
+              </Link>
+            )}
             <span>Готов</span>
           </div>
           <div className={room.status === "ready" ? "player-slot" : "player-slot empty"}>
@@ -68,9 +72,16 @@ export default async function RoomPage({
               </div>
             )}
             {secondPlayer ? (
-              <Link href={`/profile/${secondPlayer.id}`}><strong>{secondName}</strong></Link>
+              <Link href={`/profile/${secondPlayer.id}`}>
+                <strong>
+                  {[secondPlayer.firstName, secondPlayer.lastName].filter(Boolean).join(" ")}
+                </strong>
+              </Link>
             ) : (
-              <strong>{secondName}</strong>
+              <>
+                <strong>Свободное место</strong>
+                {!isPlayer && <JoinRoomButton roomId={room.id} />}
+              </>
             )}
             <span>{room.status === "ready" ? "Готов" : "Ожидается"}</span>
           </div>

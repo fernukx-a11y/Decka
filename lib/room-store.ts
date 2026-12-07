@@ -1,3 +1,7 @@
+import { randomUUID } from "node:crypto";
+import { inTransaction, query } from "@/lib/db";
+import type { PoolClient, QueryResultRow } from "pg";
+
 export type Room = {
   id: string;
   game: string;
@@ -8,29 +12,365 @@ export type Room = {
   createdAt: number;
 };
 
-export type QueueEntry = {
+export type RoomPlayer = {
+  id: string;
+  firstName: string;
+  lastName: string;
+  photoUrl: string | null;
+  seat: number;
+};
+
+export type QueueStatus = {
+  id: string;
+  status: "queued" | "matched" | "cancelled" | "expired";
+  roomId: string | null;
+};
+
+type RoomRow = QueryResultRow & {
   id: string;
   game: string;
   mode: "1v1";
-  playerId: string;
-  roomId: string | null;
-  createdAt: number;
+  is_private: boolean;
+  player_ids: string[];
+  status: "waiting" | "ready";
+  created_at: Date;
 };
 
-type Store = {
-  rooms: Map<string, Room>;
-  queues: Map<string, QueueEntry>;
+type QueueRow = QueryResultRow & {
+  id: string;
+  status: QueueStatus["status"];
+  room_id: string | null;
 };
 
-const storeKey = Symbol.for("d3cka.room-store");
+function mapRoom(row: RoomRow): Room {
+  return {
+    id: row.id,
+    game: row.game,
+    mode: row.mode,
+    private: row.is_private,
+    playerIds: row.player_ids || [],
+    status: row.status,
+    createdAt: row.created_at.getTime(),
+  };
+}
 
-export function getRoomStore(): Store {
-  const globalStore = globalThis as typeof globalThis & { [storeKey]: Store };
-  if (!globalStore[storeKey]) {
-    globalStore[storeKey] = {
-      rooms: new Map(),
-      queues: new Map(),
-    };
+async function getRoomWithClient(client: PoolClient, id: string) {
+  const { rows } = await client.query<RoomRow>(
+    `SELECT
+       r.id, r.game, r.mode, r.is_private, r.status, r.created_at,
+       COALESCE(
+         ARRAY_AGG(rp.user_id::text ORDER BY rp.seat)
+           FILTER (WHERE rp.user_id IS NOT NULL),
+         ARRAY[]::text[]
+       ) AS player_ids
+     FROM rooms r
+     LEFT JOIN room_players rp ON rp.room_id = r.id
+     WHERE r.id = $1
+     GROUP BY r.id`,
+    [id],
+  );
+  return rows[0] ? mapRoom(rows[0]) : null;
+}
+
+async function insertRoom(
+  client: PoolClient,
+  input: {
+    id: string;
+    game: string;
+    private: boolean;
+    status: Room["status"];
+    playerIds: string[];
+  },
+) {
+  await client.query(
+    `INSERT INTO rooms (id, game, mode, is_private, status, created_by)
+     VALUES ($1, $2, '1v1', $3, $4, $5)`,
+    [
+      input.id,
+      input.game,
+      input.private,
+      input.status,
+      input.playerIds[0],
+    ],
+  );
+
+  for (const [seat, userId] of input.playerIds.entries()) {
+    await client.query(
+      "INSERT INTO room_players (room_id, user_id, seat) VALUES ($1, $2, $3)",
+      [input.id, userId, seat],
+    );
   }
-  return globalStore[storeKey];
+}
+
+function isUniqueViolation(error: unknown) {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === "23505"
+  );
+}
+
+function newRoomCode() {
+  return randomUUID().replace(/-/g, "").slice(0, 8).toUpperCase();
+}
+
+export async function createRoom(input: {
+  game: string;
+  private: boolean;
+  playerId: string;
+}) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const id = newRoomCode();
+    try {
+      return await inTransaction(async (client) => {
+        await insertRoom(client, {
+          id,
+          game: input.game,
+          private: input.private,
+          status: "waiting",
+          playerIds: [input.playerId],
+        });
+        const room = await getRoomWithClient(client, id);
+        if (!room) throw new Error("Created room could not be loaded.");
+        return room;
+      });
+    } catch (error) {
+      if (!isUniqueViolation(error) || attempt === 2) throw error;
+    }
+  }
+
+  throw new Error("Could not allocate a unique room code.");
+}
+
+export async function getRoomById(id: string) {
+  const { rows } = await query<RoomRow>(
+    `SELECT
+       r.id, r.game, r.mode, r.is_private, r.status, r.created_at,
+       COALESCE(
+         ARRAY_AGG(rp.user_id::text ORDER BY rp.seat)
+           FILTER (WHERE rp.user_id IS NOT NULL),
+         ARRAY[]::text[]
+       ) AS player_ids
+     FROM rooms r
+     LEFT JOIN room_players rp ON rp.room_id = r.id
+     WHERE r.id = $1
+     GROUP BY r.id`,
+    [id],
+  );
+  return rows[0] ? mapRoom(rows[0]) : null;
+}
+
+export async function getRoomPlayers(roomId: string) {
+  const { rows } = await query<
+    QueryResultRow & {
+      id: string;
+      first_name: string;
+      last_name: string;
+      photo_url: string | null;
+      seat: number;
+    }
+  >(
+    `SELECT u.id, u.first_name, u.last_name, u.photo_url, rp.seat
+     FROM room_players rp
+     INNER JOIN users u ON u.id = rp.user_id
+     WHERE rp.room_id = $1
+     ORDER BY rp.seat`,
+    [roomId],
+  );
+  return rows.map((row) => ({
+    id: row.id,
+    firstName: row.first_name,
+    lastName: row.last_name,
+    photoUrl: row.photo_url,
+    seat: row.seat,
+  })) satisfies RoomPlayer[];
+}
+
+export async function joinRoom(roomId: string, userId: string) {
+  return inTransaction(async (client) => {
+    const roomResult = await client.query<{ status: Room["status"] }>(
+      "SELECT status FROM rooms WHERE id = $1 FOR UPDATE",
+      [roomId],
+    );
+    if (!roomResult.rows[0]) {
+      throw new RoomJoinError("Room not found.", 404);
+    }
+
+    const existing = await client.query(
+      "SELECT 1 FROM room_players WHERE room_id = $1 AND user_id = $2",
+      [roomId, userId],
+    );
+    if (existing.rowCount) {
+      const room = await getRoomWithClient(client, roomId);
+      if (!room) throw new Error("Room disappeared during join.");
+      return room;
+    }
+
+    if (roomResult.rows[0].status !== "waiting") {
+      throw new RoomJoinError("This room is no longer accepting players.", 409);
+    }
+
+    const countResult = await client.query<{ player_count: string }>(
+      "SELECT COUNT(*)::text AS player_count FROM room_players WHERE room_id = $1",
+      [roomId],
+    );
+    if (Number(countResult.rows[0]?.player_count || 0) >= 2) {
+      throw new RoomJoinError("This room is full.", 409);
+    }
+
+    await client.query(
+      "INSERT INTO room_players (room_id, user_id, seat) VALUES ($1, $2, 1)",
+      [roomId, userId],
+    );
+    await client.query("UPDATE rooms SET status = 'ready' WHERE id = $1", [
+      roomId,
+    ]);
+
+    const room = await getRoomWithClient(client, roomId);
+    if (!room) throw new Error("Joined room could not be loaded.");
+    return room;
+  });
+}
+
+export class RoomJoinError extends Error {
+  constructor(
+    message: string,
+    public readonly statusCode: 404 | 409,
+  ) {
+    super(message);
+    this.name = "RoomJoinError";
+  }
+}
+
+export async function enqueuePlayer(input: {
+  game: string;
+  playerId: string;
+}): Promise<{ status: "queued"; queueId: string } | {
+  status: "matched";
+  queueId: string;
+  roomId: string;
+}> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await inTransaction(async (client) => {
+        await client.query(
+          "SELECT pg_advisory_xact_lock(hashtext($1), hashtext('1v1'))",
+          [input.game],
+        );
+        await client.query(
+          `UPDATE matchmaking_queue
+           SET status = 'expired', updated_at = NOW()
+           WHERE game = $1 AND mode = '1v1'
+             AND status = 'queued' AND expires_at <= NOW()`,
+          [input.game],
+        );
+
+        const existing = await client.query<QueueRow>(
+          `SELECT id, status, room_id
+           FROM matchmaking_queue
+           WHERE user_id = $1 AND status = 'queued' AND expires_at > NOW()
+           ORDER BY created_at
+           LIMIT 1`,
+          [input.playerId],
+        );
+        if (existing.rows[0]) {
+          return { status: "queued", queueId: existing.rows[0].id };
+        }
+
+        const candidate = await client.query<
+          QueryResultRow & { id: string; user_id: string }
+        >(
+          `SELECT id, user_id
+           FROM matchmaking_queue
+           WHERE game = $1 AND mode = '1v1'
+             AND status = 'queued' AND expires_at > NOW()
+             AND user_id <> $2
+           ORDER BY created_at, id
+           LIMIT 1
+           FOR UPDATE SKIP LOCKED`,
+          [input.game, input.playerId],
+        );
+
+        if (!candidate.rows[0]) {
+          const queued = await client.query<{ id: string }>(
+            `INSERT INTO matchmaking_queue (game, mode, user_id, status)
+             VALUES ($1, '1v1', $2, 'queued')
+             RETURNING id`,
+            [input.game, input.playerId],
+          );
+          return { status: "queued", queueId: queued.rows[0].id };
+        }
+
+        const roomId = newRoomCode();
+        await insertRoom(client, {
+          id: roomId,
+          game: input.game,
+          private: false,
+          status: "ready",
+          playerIds: [candidate.rows[0].user_id, input.playerId],
+        });
+
+        await client.query(
+          `UPDATE matchmaking_queue
+           SET status = 'matched', room_id = $2, updated_at = NOW()
+           WHERE id = $1 AND status = 'queued'`,
+          [candidate.rows[0].id, roomId],
+        );
+        const current = await client.query<{ id: string }>(
+          `INSERT INTO matchmaking_queue (
+             game, mode, user_id, status, room_id, updated_at
+           )
+           VALUES ($1, '1v1', $2, 'matched', $3, NOW())
+           RETURNING id`,
+          [input.game, input.playerId, roomId],
+        );
+
+        return {
+          status: "matched",
+          queueId: current.rows[0].id,
+          roomId,
+        };
+      });
+    } catch (error) {
+      if (!isUniqueViolation(error) || attempt === 2) throw error;
+    }
+  }
+
+  throw new Error("Could not complete matchmaking.");
+}
+
+export async function getQueueStatus(queueId: string, playerId: string) {
+  await query(
+    `UPDATE matchmaking_queue
+     SET status = 'expired', updated_at = NOW()
+     WHERE id = $1 AND user_id = $2
+       AND status = 'queued' AND expires_at <= NOW()`,
+    [queueId, playerId],
+  );
+  const { rows } = await query<QueueRow>(
+    `SELECT id, status, room_id
+     FROM matchmaking_queue
+     WHERE id = $1 AND user_id = $2
+     LIMIT 1`,
+    [queueId, playerId],
+  );
+  return rows[0]
+    ? {
+        id: rows[0].id,
+        status: rows[0].status,
+        roomId: rows[0].room_id,
+      } satisfies QueueStatus
+    : null;
+}
+
+export async function cancelQueueEntry(queueId: string, playerId: string) {
+  await query(
+    `UPDATE matchmaking_queue
+     SET status = CASE WHEN expires_at <= NOW() THEN 'expired' ELSE 'cancelled' END,
+         updated_at = NOW()
+     WHERE id = $1 AND user_id = $2 AND status = 'queued'`,
+    [queueId, playerId],
+  );
+  return getQueueStatus(queueId, playerId);
 }

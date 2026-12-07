@@ -6,21 +6,31 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate"
   },
   "dependencies": {
+    "@neon/config": "^1.14.18",
+    "@neon/env": "^2.1.21",
     "@twa-dev/sdk": "8.0.2",
+    "@vercel/functions": "^3.12.2",
+    "drizzle-orm": "^0.45.4",
+    "lucide-react": "0.468.0",
     "next": "16.1.1",
+    "pg": "^8.23.1",
     "react": "19.2.3",
-    "react-dom": "19.2.3",
-    "lucide-react": "0.468.0"
+    "react-dom": "19.2.3"
   },
   "devDependencies": {
     "@types/node": "22.10.2",
+    "@types/pg": "^8.23.1",
     "@types/react": "19.0.3",
     "@types/react-dom": "19.0.2",
-    "typescript": "5.7.2",
+    "dotenv": "^18.0.10",
+    "drizzle-kit": "^0.31.11",
     "eslint": "9.17.0",
-    "eslint-config-next": "16.1.1"
+    "eslint-config-next": "16.1.1",
+    "typescript": "5.7.2"
   }
 }

@@ -1,6 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { inTransaction, query } from "@/lib/db";
 import type { TelegramUser } from "./telegram-auth";
 
 export type PrivacySettings = {
@@ -23,121 +22,175 @@ export type UserAccount = {
 
 export type MatchRecord = {
   id: string;
-  roomId: string;
+  roomId: string | null;
   game: string;
   playerIds: string[];
   result: "win" | "loss" | "finished";
   finishedAt: number;
 };
 
-type UserStoreData = {
-  users: UserAccount[];
-  matches: MatchRecord[];
+type UserRow = {
+  id: string;
+  telegram_id: string | null;
+  first_name: string;
+  last_name: string;
+  username: string | null;
+  photo_url: string | null;
+  private_profile: boolean;
+  allow_telegram_link: boolean;
+  show_match_history: boolean;
+  created_at: Date;
+  updated_at: Date;
 };
 
-const dataDirectory = path.join(process.cwd(), ".data");
-const dataFile = path.join(dataDirectory, "d3cka.json");
+type MatchRow = {
+  id: string;
+  room_id: string | null;
+  game: string;
+  result: MatchRecord["result"];
+  finished_at: Date;
+};
 
-function loadData(): UserStoreData {
-  try {
-    return JSON.parse(readFileSync(dataFile, "utf8")) as UserStoreData;
-  } catch {
-    return { users: [], matches: [] };
-  }
-}
-
-function saveData(data: UserStoreData) {
-  mkdirSync(dataDirectory, { recursive: true });
-  writeFileSync(dataFile, JSON.stringify(data, null, 2), "utf8");
-}
-
-function createUser(telegram: TelegramUser | null, devName = "Игрок"): UserAccount {
-  const now = Date.now();
+function mapUser(row: UserRow): UserAccount {
   return {
-    id: randomUUID(),
-    telegramId: telegram ? String(telegram.id) : null,
-    firstName: telegram?.first_name || devName,
-    lastName: telegram?.last_name || "",
-    username: telegram?.username || null,
-    photoUrl: telegram?.photo_url || null,
+    id: row.id,
+    telegramId: row.telegram_id,
+    firstName: row.first_name,
+    lastName: row.last_name,
+    username: row.username,
+    photoUrl: row.photo_url,
     privacy: {
-      privateProfile: false,
-      allowTelegramLink: true,
-      showMatchHistory: true,
+      privateProfile: row.private_profile,
+      allowTelegramLink: row.allow_telegram_link,
+      showMatchHistory: row.show_match_history,
     },
-    createdAt: now,
-    updatedAt: now,
+    createdAt: row.created_at.getTime(),
+    updatedAt: row.updated_at.getTime(),
   };
 }
 
-export function upsertTelegramUser(telegram: TelegramUser) {
-  const data = loadData();
-  let user = data.users.find((item) => item.telegramId === String(telegram.id));
-
-  if (!user) {
-    user = createUser(telegram);
-    data.users.push(user);
-  } else {
-    user.firstName = telegram.first_name;
-    user.lastName = telegram.last_name || "";
-    user.username = telegram.username || null;
-    user.photoUrl = telegram.photo_url || null;
-    user.updatedAt = Date.now();
-  }
-
-  saveData(data);
-  return user;
+function mapMatch(row: MatchRow, playerIds: string[]): MatchRecord {
+  return {
+    id: row.id,
+    roomId: row.room_id,
+    game: row.game,
+    playerIds,
+    result: row.result,
+    finishedAt: row.finished_at.getTime(),
+  };
 }
 
-export function getOrCreateDevUser() {
-  const data = loadData();
-  let user = data.users.find((item) => item.telegramId === null);
-  if (!user) {
-    user = createUser(null);
-    data.users.push(user);
-  }
-  saveData(data);
-  return user;
+export async function upsertTelegramUser(telegram: TelegramUser) {
+  const { rows } = await query<UserRow>(
+    `INSERT INTO users (
+       telegram_id, first_name, last_name, username, photo_url
+     )
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (telegram_id) DO UPDATE SET
+       first_name = EXCLUDED.first_name,
+       last_name = EXCLUDED.last_name,
+       username = EXCLUDED.username,
+       photo_url = EXCLUDED.photo_url,
+       updated_at = NOW()
+     RETURNING *`,
+    [
+      String(telegram.id),
+      telegram.first_name,
+      telegram.last_name || "",
+      telegram.username || null,
+      telegram.photo_url || null,
+    ],
+  );
+
+  return mapUser(rows[0]);
 }
 
-export function getUserById(id: string) {
-  return loadData().users.find((user) => user.id === id) || null;
+export async function getOrCreateDevUser() {
+  const { rows } = await query<UserRow>(
+    `INSERT INTO users (dev_key, first_name)
+     VALUES ('browser-dev', 'Игрок')
+     ON CONFLICT (dev_key) DO UPDATE
+       SET updated_at = users.updated_at
+     RETURNING *`,
+  );
+
+  return mapUser(rows[0]);
 }
 
-export function updatePrivacy(
+export async function getUserById(id: string) {
+  const { rows } = await query<UserRow>(
+    "SELECT * FROM users WHERE id = $1 LIMIT 1",
+    [id],
+  );
+  return rows[0] ? mapUser(rows[0]) : null;
+}
+
+export async function updatePrivacy(
   id: string,
   privacy: Partial<PrivacySettings>,
 ) {
-  const data = loadData();
-  const user = data.users.find((item) => item.id === id);
-  if (!user) return null;
-
-  user.privacy = { ...user.privacy, ...privacy };
-  user.updatedAt = Date.now();
-  saveData(data);
-  return user;
+  const { rows } = await query<UserRow>(
+    `UPDATE users SET
+       private_profile = COALESCE($2::boolean, private_profile),
+       allow_telegram_link = COALESCE($3::boolean, allow_telegram_link),
+       show_match_history = COALESCE($4::boolean, show_match_history),
+       updated_at = NOW()
+     WHERE id = $1
+     RETURNING *`,
+    [
+      id,
+      privacy.privateProfile ?? null,
+      privacy.allowTelegramLink ?? null,
+      privacy.showMatchHistory ?? null,
+    ],
+  );
+  return rows[0] ? mapUser(rows[0]) : null;
 }
 
-export function addMatch(match: Omit<MatchRecord, "id" | "finishedAt">) {
-  const data = loadData();
-  const record: MatchRecord = {
-    ...match,
-    id: randomUUID(),
-    finishedAt: Date.now(),
-  };
-  data.matches.push(record);
-  saveData(data);
-  return record;
+export async function addMatch(
+  match: Omit<MatchRecord, "id" | "finishedAt">,
+) {
+  return inTransaction(async (client) => {
+    const id = randomUUID();
+    const { rows } = await client.query<MatchRow>(
+      `INSERT INTO match_history (id, room_id, game, result)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id, room_id, game, result, finished_at`,
+      [id, match.roomId, match.game, match.result],
+    );
+
+    await client.query(
+      `INSERT INTO match_participants (match_id, user_id)
+       SELECT $1, unnest($2::uuid[])`,
+      [id, match.playerIds],
+    );
+
+    return mapMatch(rows[0], match.playerIds);
+  });
 }
 
-export function getMatchesForUser(id: string) {
-  return loadData()
-    .matches.filter((match) => match.playerIds.includes(id))
-    .sort((a, b) => b.finishedAt - a.finishedAt);
+export async function getMatchesForUser(id: string) {
+  const { rows } = await query<MatchRow & { player_ids: string[] }>(
+    `SELECT
+       m.id, m.room_id, m.game, m.result, m.finished_at,
+       ARRAY(
+         SELECT mp2.user_id::text
+         FROM match_participants mp2
+         WHERE mp2.match_id = m.id
+         ORDER BY mp2.user_id
+       ) AS player_ids
+     FROM match_history m
+     INNER JOIN match_participants mp ON mp.match_id = m.id
+     WHERE mp.user_id = $1
+     ORDER BY m.finished_at DESC`,
+    [id],
+  );
+
+  return rows.map((row) => mapMatch(row, row.player_ids));
 }
 
-export function getPublicProfile(id: string, viewerId: string | null) {
-  const user = getUserById(id);
+export async function getPublicProfile(id: string, viewerId: string | null) {
+  const user = await getUserById(id);
   if (!user) return null;
 
   const isOwner = viewerId === id;
@@ -157,7 +210,7 @@ export function getPublicProfile(id: string, viewerId: string | null) {
   }
 
   const matches = user.privacy.showMatchHistory || isOwner
-    ? getMatchesForUser(id)
+    ? await getMatchesForUser(id)
     : [];
 
   return {

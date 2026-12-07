@@ -1,23 +1,21 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Users, Zap, Link as LinkIcon, LoaderCircle } from "lucide-react";
+import { Users, Zap, LoaderCircle } from "lucide-react";
 import type { GameDefinition } from "@/lib/games";
 
 type MatchmakingResult = {
-  status: "queued" | "matched";
+  status: "queued" | "matched" | "cancelled" | "expired";
   queueId?: string;
   roomId?: string;
+  error?: string;
 };
 
-function getPlayerId() {
-  const key = "d3cka-player-id";
-  let id = localStorage.getItem(key);
-  if (!id) {
-    id = crypto.randomUUID();
-    localStorage.setItem(key, id);
-  }
-  return id;
+async function getApiError(response: Response, fallback: string) {
+  const data = (await response.json().catch(() => null)) as
+    | { error?: string }
+    | null;
+  return data?.error || fallback;
 }
 
 export function GameModeMenu({ game }: { game: GameDefinition }) {
@@ -32,14 +30,29 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
     const timer = window.setInterval(async () => {
       try {
         const response = await fetch(`/api/matchmaking/${queueId}`);
+        if (!response.ok) {
+          throw new Error(
+            await getApiError(response, "Не удалось проверить поиск соперника."),
+          );
+        }
         const data = (await response.json()) as MatchmakingResult;
         if (data.status === "matched" && data.roomId) {
           setRoomId(data.roomId);
           setSearching(false);
           window.clearInterval(timer);
+        } else if (data.status === "cancelled") {
+          setSearching(false);
+          setError("Поиск соперника отменён.");
+          window.clearInterval(timer);
+        } else if (data.status === "expired") {
+          setSearching(false);
+          setError("Время поиска истекло. Начните новый поиск.");
+          window.clearInterval(timer);
         }
-      } catch {
-        setError("Не удалось проверить поиск соперника.");
+      } catch (reason) {
+        setSearching(false);
+        setError(reason instanceof Error ? reason.message : "Ошибка поиска.");
+        window.clearInterval(timer);
       }
     }, 1000);
 
@@ -49,6 +62,7 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
   async function startQuickSearch() {
     setError("");
     setRoomId(null);
+    setQueueId(null);
     setSearching(true);
 
     try {
@@ -58,17 +72,20 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
         body: JSON.stringify({
           game: game.slug,
           mode: "1v1",
-          playerId: getPlayerId(),
         }),
       });
 
       const data = (await response.json()) as MatchmakingResult;
-      if (!response.ok) throw new Error("Поиск соперника недоступен.");
+      if (!response.ok) {
+        throw new Error(data.error || "Поиск соперника недоступен.");
+      }
 
       setQueueId(data.queueId ?? null);
       if (data.status === "matched" && data.roomId) {
         setRoomId(data.roomId);
         setSearching(false);
+      } else if (data.status !== "queued" || !data.queueId) {
+        throw new Error("Сервер не подтвердил постановку в очередь.");
       }
     } catch (reason) {
       setSearching(false);
@@ -78,7 +95,23 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
 
   async function cancelSearch() {
     if (queueId) {
-      await fetch(`/api/matchmaking/${queueId}`, { method: "DELETE" });
+      try {
+        const response = await fetch(`/api/matchmaking/${queueId}`, {
+          method: "DELETE",
+        });
+        const data = (await response.json()) as MatchmakingResult;
+        if (!response.ok) {
+          throw new Error(data.error || "Не удалось отменить поиск.");
+        }
+        if (data.status === "matched" && data.roomId) {
+          setRoomId(data.roomId);
+          setSearching(false);
+          return;
+        }
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : "Ошибка отмены.");
+        return;
+      }
     }
     setQueueId(null);
     setSearching(false);
@@ -93,12 +126,16 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
         body: JSON.stringify({
           game: game.slug,
           mode: "1v1",
-          playerId: getPlayerId(),
           private: true,
         }),
       });
-      const data = (await response.json()) as { id?: string };
-      if (!response.ok || !data.id) throw new Error("Не удалось создать комнату.");
+      const data = (await response.json()) as { id?: string; error?: string };
+      if (!response.ok) {
+        throw new Error(data.error || "Не удалось создать комнату.");
+      }
+      if (!data.id) {
+        throw new Error("Сервер не вернул созданную комнату.");
+      }
       window.location.href = `/rooms/${data.id}`;
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Произошла ошибка.");
@@ -149,7 +186,13 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
             </small>
           </span>
           {searching ? (
-            <span className="cancel-label" onClick={cancelSearch}>
+            <span
+              className="cancel-label"
+              onClick={(event) => {
+                event.stopPropagation();
+                void cancelSearch();
+              }}
+            >
               Отменить
             </span>
           ) : (

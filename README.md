@@ -16,7 +16,18 @@ D3cka — масштабируемая платформа карточных и�
 
 Игровая механика Дурака пока не реализована.
 
-Для Telegram Mini App серверно задаются переменные `TELEGRAM_BOT_TOKEN` и `D3CKA_SESSION_SECRET`. В обычном браузере используется dev-сессия без передачи Telegram-данных.
+Для Telegram Mini App серверно задаются `TELEGRAM_BOT_TOKEN` и `D3CKA_SESSION_SECRET`. Neon подключается через `DATABASE_URL` (pooled) и `DATABASE_URL_UNPOOLED` (direct, migrations). В обычном браузере используется dev-сессия без передачи Telegram-данных.
+
+## Database
+
+Drizzle schema is in `db/schema.ts`; SQL migrations are generated into `drizzle/`.
+
+```powershell
+npm.cmd run db:generate
+npm.cmd run db:migrate
+```
+
+Migrations use `DATABASE_URL_UNPOOLED` where available. Application queries use the pooled `DATABASE_URL`, including on Vercel.
 
 ## Стек
 

@@ -5,7 +5,11 @@
 - `app` — страницы Next.js и серверные Route Handlers.
 - `components` — общий интерфейс платформы и игровое меню.
 - `lib/games.ts` — реестр доступных карточных игр.
-- `lib/room-store.ts` — временное серверное хранилище комнат и очереди.
+- `lib/db.ts` — PostgreSQL pool, транзакции и Vercel Fluid pool lifecycle.
+- `lib/room-store.ts` — PostgreSQL persistence for rooms and matchmaking.
+- `lib/user-store.ts` — PostgreSQL persistence for accounts, privacy and match history.
+- `db/schema.ts` — Drizzle schema source for SQL migrations.
+- `drizzle/` — versioned database migrations.
 - `docs` — проектная документация.
 
 ## Реестр игр
@@ -24,10 +28,10 @@
 - `GET /api/matchmaking/[id]` — проверить состояние поиска.
 - `DELETE /api/matchmaking/[id]` — отменить поиск.
 
-Состояние хранится в памяти одного серверного процесса. Этот вариант предназначен только для разработки прототипа. Production-требования требуют PostgreSQL для матчей и персистентных данных, а Redis — для распределенной очереди и соединений.
+Комнаты, участники, очередь поиска, пользователи и история матчей хранятся в PostgreSQL. Очередь пары транзакционно сериализуется короткой advisory transaction lock по игре/режиму, а активный игрок защищен уникальным partial index. Redis для текущей очереди не требуется.
 
 ## Telegram
 
 Секреты Telegram не используются во frontend. Клиент передает исходный `initData` в `/api/auth/telegram`, после чего сервер проверяет подпись HMAC-SHA256 с серверным bot-токеном.
 
-Telegram-пользователь связывается с внутренним UUID и сохраняется в локальном JSON-хранилище. В production этот модуль заменяется таблицами PostgreSQL без изменения интерфейса профиля.
+Telegram-пользователь связывается с внутренним UUID и сохраняется в PostgreSQL. Не публикуйте `telegram_id` в API; публичные ответы профиля используют внутренний UUID и поля, разрешённые privacy-настройками.
