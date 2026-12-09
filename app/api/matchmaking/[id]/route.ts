@@ -21,6 +21,18 @@ export async function GET(
     return NextResponse.json({ error: "Queue entry not found." }, { status: 404 });
   }
 
+  if (entry.status !== "queued") {
+    console.info("[matchmaking:poll-terminal]", {
+      status: entry.status,
+      hasRoomId: Boolean(entry.roomId),
+    });
+  } else if (entry.remainingSeconds % 60 === 0) {
+    console.info("[matchmaking:poll-queued]", {
+      status: entry.status,
+      remainingSeconds: entry.remainingSeconds,
+    });
+  }
+
   if (entry.status === "matched" && entry.roomId) {
     try {
       await createDurakReadiness(entry.roomId);

@@ -24,6 +24,11 @@ export async function POST(request: Request) {
       game: body.game,
       playerId: userId,
     });
+    console.info("[matchmaking:post]", {
+      status: result.status,
+      hasQueueId: Boolean(result.queueId),
+      hasRoomId: "roomId" in result && Boolean(result.roomId),
+    });
     if (result.status === "matched") {
       await createDurakReadiness(result.roomId);
     }

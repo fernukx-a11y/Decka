@@ -24,6 +24,7 @@ export type QueueStatus = {
   id: string;
   status: "queued" | "matched" | "cancelled" | "expired";
   roomId: string | null;
+  remainingSeconds: number;
 };
 
 type RoomRow = QueryResultRow & {
@@ -543,6 +544,10 @@ export async function enqueuePlayer(input: {
           game: input.game,
         });
         if (activeRoom) {
+          console.info("[matchmaking:enqueue-cancelled]", {
+            reason: "active_durak_room",
+            hasRoomId: true,
+          });
           await client.query(
             `UPDATE matchmaking_queue
              SET status = 'cancelled', updated_at = NOW()
@@ -564,6 +569,10 @@ export async function enqueuePlayer(input: {
           input.playerId,
         );
         if (otherActiveRoom) {
+          console.info("[matchmaking:enqueue-cancelled]", {
+            reason: "other_active_room",
+            hasRoomId: false,
+          });
           await client.query(
             `UPDATE matchmaking_queue
              SET status = 'cancelled', updated_at = NOW()
@@ -645,6 +654,10 @@ export async function enqueuePlayer(input: {
           candidate.rows[0].user_id,
         );
         if (candidateActiveRoom) {
+          console.info("[matchmaking:candidate-skipped]", {
+            reason: "candidate_has_active_room",
+            currentPlayerRequeued: true,
+          });
           await client.query(
             `UPDATE matchmaking_queue
              SET status = 'cancelled', updated_at = NOW()
@@ -745,8 +758,14 @@ export async function getQueueStatus(queueId: string, playerId: string) {
        AND status = 'queued' AND expires_at <= NOW()`,
     [queueId, playerId],
   );
-  const { rows } = await query<QueueRow>(
-    `SELECT id, status, room_id
+  const { rows } = await query<
+    QueueRow & { remaining_seconds: number }
+  >(
+    `SELECT id, status, room_id,
+            GREATEST(
+              0,
+              CEIL(EXTRACT(EPOCH FROM (expires_at - NOW())))::integer
+            ) AS remaining_seconds
      FROM matchmaking_queue
      WHERE id = $1 AND user_id = $2
      LIMIT 1`,
@@ -757,6 +776,7 @@ export async function getQueueStatus(queueId: string, playerId: string) {
         id: rows[0].id,
         status: rows[0].status,
         roomId: rows[0].room_id,
+        remainingSeconds: rows[0].remaining_seconds,
       } satisfies QueueStatus
     : null;
 }
