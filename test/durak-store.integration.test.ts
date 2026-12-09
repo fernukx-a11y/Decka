@@ -680,6 +680,7 @@ test("long stale heartbeat is cleaned by the server sweep", async (t) => {
 test("player in an active ready room cannot be matched twice", async (t) => {
   if (!dockerAvailable) return t.skip(skipReason);
   const activeRoom = await createReadyRoom();
+  await createDurakReadiness(activeRoom.roomId);
   const third = await createTestUser("duplicate-candidate");
 
   const thirdQueue = await enqueuePlayer({
@@ -711,12 +712,14 @@ test("player in an active ready room cannot be matched twice", async (t) => {
 test("player in active ready room is rejected before queue insertion", async (t) => {
   if (!dockerAvailable) return t.skip(skipReason);
   const activeRoom = await createReadyRoom();
+  await createDurakReadiness(activeRoom.roomId);
 
   const result = await enqueuePlayer({
     game: "durak",
     playerId: activeRoom.first,
   });
   assert.equal(result.status, "cancelled");
+  assert.equal(result.status === "cancelled" && result.roomId, activeRoom.roomId);
 
   const queueCount = await pool?.query(
     `SELECT COUNT(*)::integer AS count
@@ -727,6 +730,38 @@ test("player in active ready room is rejected before queue insertion", async (t)
     [activeRoom.first],
   );
   assert.equal(queueCount?.rows[0]?.count, 0);
+});
+
+test("expired readiness does not return the cancelled null queue response", async (t) => {
+  if (!dockerAvailable) return t.skip(skipReason);
+  const staleRoom = await createReadyRoom();
+  await createDurakReadiness(staleRoom.roomId);
+  await pool?.query(
+    `UPDATE durak_readiness
+     SET status = 'expired', finished_at = NOW(), updated_at = NOW()
+     WHERE room_id = $1`,
+    [staleRoom.roomId],
+  );
+
+  const result = await enqueuePlayer({
+    game: "durak",
+    playerId: staleRoom.first,
+  });
+
+  const responseBody = JSON.stringify(result);
+  assert.equal(result.status, "queued");
+  assert.equal(typeof result.queueId, "string");
+  assert.notEqual(responseBody, '{"status":"cancelled","queueId":null}');
+
+  const queueCount = await pool?.query(
+    `SELECT COUNT(*)::integer AS count
+     FROM matchmaking_queue
+     WHERE user_id = $1
+       AND game = 'durak'
+       AND status = 'queued'`,
+    [staleRoom.first],
+  );
+  assert.equal(queueCount?.rows[0]?.count, 1);
 });
 
 test("parallel requests from one player create one queue entry", async (t) => {
@@ -750,7 +785,7 @@ test("parallel requests from one player create one queue entry", async (t) => {
   assert.equal(queueCount?.rows[0]?.count, 1);
 });
 
-test("ready player timeout returns to queue successfully", async (t) => {
+test("ready player timeout returns to queue and can be matched again", async (t) => {
   if (!dockerAvailable) return t.skip(skipReason);
   const oldRoom = await createReadyRoom();
   await createDurakReadiness(oldRoom.roomId);
@@ -771,14 +806,34 @@ test("ready player timeout returns to queue successfully", async (t) => {
     true,
   );
 
-  const queueCount = await pool?.query(
-    `SELECT COUNT(*)::integer AS count
+  const newOpponent = await createTestUser("timeout-new-opponent");
+  const matched = await enqueuePlayer({
+    game: "durak",
+    playerId: newOpponent,
+  });
+  assert.equal(matched.status, "matched");
+  if (matched.status === "matched") {
+    await createDurakReadiness(matched.roomId);
+  }
+
+  const returnedPlayerQueue = await pool?.query<{ status: string; room_id: string }>(
+    `SELECT status, room_id
      FROM matchmaking_queue
      WHERE user_id = $1
-       AND status = 'queued'`,
+       AND game = 'durak'
+       AND status = 'matched'`,
     [oldRoom.first],
   );
-  assert.equal(queueCount?.rows[0]?.count === 1 || state.outcome === "matched", true);
+  assert.equal(returnedPlayerQueue?.rows.length, 1);
+  assert.equal(returnedPlayerQueue?.rows[0]?.room_id, matched.roomId);
+
+  const newReadiness = await pool?.query<{ status: string }>(
+    `SELECT status
+     FROM durak_readiness
+     WHERE room_id = $1`,
+    [matched.roomId],
+  );
+  assert.equal(newReadiness?.rows[0]?.status, "waiting");
 });
 
 test("parallel matchmaking does not create multiple rooms for one player", async (t) => {

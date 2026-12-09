@@ -37,6 +37,27 @@ function readinessErrorResponse(error: DurakReadinessError) {
   }
 }
 
+export function logReadinessError(stage: "get" | "post", error: unknown) {
+  const pgError =
+    typeof error === "object" && error !== null && "code" in error
+      ? String((error as { code?: unknown }).code ?? "")
+      : undefined;
+  const message =
+    error instanceof Error
+      ? error.message
+      : "Unknown readiness error";
+  const name =
+    error instanceof Error
+      ? error.name
+      : "UnknownError";
+  console.error("[readiness]", {
+    stage,
+    errorName: name,
+    errorMessage: message,
+    ...(pgError ? { postgresCode: pgError } : {}),
+  });
+}
+
 export async function GET(
   _request: Request,
   { params }: { params: Promise<{ id: string }> },
@@ -73,7 +94,7 @@ export async function GET(
     if (error instanceof DurakReadinessError) {
       return readinessErrorResponse(error);
     }
-    console.error("Failed to load Durak readiness.");
+    logReadinessError("get", error);
     return NextResponse.json(
       { error: "Readiness state is temporarily unavailable." },
       { status: 503 },
@@ -125,7 +146,7 @@ export async function POST(
     if (error instanceof DurakReadinessError) {
       return readinessErrorResponse(error);
     }
-    console.error("Failed to confirm Durak readiness.");
+    logReadinessError("post", error);
     return NextResponse.json(
       { error: "Readiness could not be updated." },
       { status: 503 },

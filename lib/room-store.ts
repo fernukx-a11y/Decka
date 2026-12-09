@@ -253,6 +253,7 @@ export async function enqueuePlayer(input: {
 } | {
   status: "cancelled";
   queueId: null;
+  roomId: string;
 }> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
@@ -274,10 +275,26 @@ export async function enqueuePlayer(input: {
            FROM room_players rp
            INNER JOIN rooms r ON r.id = rp.room_id
            WHERE rp.user_id = $1
+             AND r.game = $2
              AND r.status = 'ready'
+             AND (
+               EXISTS (
+                 SELECT 1
+                 FROM durak_readiness dr
+                 WHERE dr.room_id = rp.room_id
+                   AND dr.status = 'waiting'
+                   AND dr.expires_at > NOW()
+               )
+               OR EXISTS (
+                 SELECT 1
+                 FROM durak_games dg
+                 WHERE dg.room_id = rp.room_id
+                   AND dg.status = 'playing'
+               )
+             )
            LIMIT 1
            FOR SHARE`,
-          [input.playerId],
+          [input.playerId, input.game],
         );
         if (activeRoom.rows[0]) {
           await client.query(
@@ -292,6 +309,7 @@ export async function enqueuePlayer(input: {
           return {
             status: "cancelled",
             queueId: null,
+            roomId: activeRoom.rows[0].room_id,
           };
         }
 
@@ -355,10 +373,26 @@ export async function enqueuePlayer(input: {
            FROM room_players rp
            INNER JOIN rooms r ON r.id = rp.room_id
            WHERE rp.user_id = $1
+             AND r.game = $2
              AND r.status = 'ready'
+             AND (
+               EXISTS (
+                 SELECT 1
+                 FROM durak_readiness dr
+                 WHERE dr.room_id = rp.room_id
+                   AND dr.status = 'waiting'
+                   AND dr.expires_at > NOW()
+               )
+               OR EXISTS (
+                 SELECT 1
+                 FROM durak_games dg
+                 WHERE dg.room_id = rp.room_id
+                   AND dg.status = 'playing'
+               )
+             )
            LIMIT 1
            FOR SHARE`,
-          [candidate.rows[0].user_id],
+          [candidate.rows[0].user_id, input.game],
         );
         if (candidateActiveRoom.rows[0]) {
           await client.query(

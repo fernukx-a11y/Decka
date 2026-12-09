@@ -29,6 +29,22 @@ export async function POST(request: Request) {
     }
     return NextResponse.json(result);
   } catch (error) {
+    const pgCode =
+      typeof error === "object" && error !== null && "code" in error
+        ? String((error as { code?: unknown }).code ?? "")
+        : undefined;
+    console.error("[matchmaking:create-readiness]", {
+      stage: "create-readiness",
+      errorName:
+        error instanceof Error
+          ? error.name
+          : "UnknownError",
+      errorMessage:
+        error instanceof Error
+          ? error.message
+          : "Unknown matchmaking error",
+      ...(pgCode ? { postgresCode: pgCode } : {}),
+    });
     if (error instanceof DurakReadinessError) {
       if (error.code === "ROOM_NOT_FOUND") {
         return NextResponse.json(

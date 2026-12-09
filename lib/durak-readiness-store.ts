@@ -356,8 +356,24 @@ async function matchReadyPlayerWithClient(
      FROM room_players rp
      INNER JOIN rooms r ON r.id = rp.room_id
      WHERE rp.user_id = $1
+       AND r.game = 'durak'
        AND r.status = 'ready'
        AND rp.room_id <> $2
+       AND (
+         EXISTS (
+           SELECT 1
+           FROM durak_readiness dr
+           WHERE dr.room_id = rp.room_id
+             AND dr.status = 'waiting'
+             AND dr.expires_at > NOW()
+         )
+         OR EXISTS (
+           SELECT 1
+           FROM durak_games dg
+           WHERE dg.room_id = rp.room_id
+             AND dg.status = 'playing'
+         )
+       )
      LIMIT 1
      FOR SHARE`,
     [readyUserId, oldRoomId],
@@ -402,7 +418,23 @@ async function matchReadyPlayerWithClient(
      FROM room_players rp
      INNER JOIN rooms r ON r.id = rp.room_id
      WHERE rp.user_id = $1
+       AND r.game = 'durak'
        AND r.status = 'ready'
+       AND (
+         EXISTS (
+           SELECT 1
+           FROM durak_readiness dr
+           WHERE dr.room_id = rp.room_id
+             AND dr.status = 'waiting'
+             AND dr.expires_at > NOW()
+         )
+         OR EXISTS (
+           SELECT 1
+           FROM durak_games dg
+           WHERE dg.room_id = rp.room_id
+             AND dg.status = 'playing'
+         )
+       )
      LIMIT 1
      FOR SHARE`,
     [candidate.rows[0].user_id],

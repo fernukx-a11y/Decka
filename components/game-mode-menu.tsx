@@ -19,6 +19,14 @@ async function getApiError(response: Response, fallback: string) {
   return data?.error || fallback;
 }
 
+export function getMatchmakingRoomId(
+  result: MatchmakingResult,
+): string | null {
+  if (result.status === "matched" && result.roomId) return result.roomId;
+  if (result.status === "cancelled" && result.roomId) return result.roomId;
+  return null;
+}
+
 export function GameModeMenu({ game }: { game: GameDefinition }) {
   const { status: authStatus, error: authError } = useAppAuth();
   const isAuthenticated = authStatus === "authenticated";
@@ -46,6 +54,12 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
           setSearching(false);
           window.clearInterval(timer);
         } else if (data.status === "cancelled") {
+          if (data.roomId) {
+            setRoomId(data.roomId);
+            setSearching(false);
+            window.clearInterval(timer);
+            return;
+          }
           setSearching(false);
           setError("Поиск соперника отменён.");
           window.clearInterval(timer);
@@ -92,9 +106,13 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
       }
 
       setQueueId(data.queueId ?? null);
-      if (data.status === "matched" && data.roomId) {
-        setRoomId(data.roomId);
+      const existingRoomId = getMatchmakingRoomId(data);
+      if (existingRoomId) {
+        setRoomId(existingRoomId);
         setSearching(false);
+      } else if (data.status === "cancelled") {
+        setSearching(false);
+        setError("Вы уже находитесь в активной комнате.");
       } else if (data.status !== "queued" || !data.queueId) {
         throw new Error("Сервер не подтвердил постановку в очередь.");
       }
