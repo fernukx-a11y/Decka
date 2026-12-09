@@ -170,6 +170,12 @@ export async function findActiveDurakRoomWithClient(
            FROM durak_games dg
            WHERE dg.room_id = rp.room_id
              AND dg.status = 'playing'
+             AND NOT EXISTS (
+               SELECT 1
+               FROM durak_readiness dr
+               WHERE dr.room_id = rp.room_id
+                 AND dr.status <> 'started'
+             )
              AND (
                SELECT COUNT(*)
                FROM room_players rp2

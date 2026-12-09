@@ -592,6 +592,80 @@ test("stale matched queue history cannot restore an inactive old room", async (t
   assert.equal(state.newRoomId, null);
 });
 
+test("expired readiness on a playing room starts a new room and timer", async (t) => {
+  if (!dockerAvailable) return t.skip(skipReason);
+  const staleRoom = await createReadyRoom();
+  await createDurakReadiness(staleRoom.roomId);
+  await createDurakGame(staleRoom.roomId);
+  await pool?.query(
+    `UPDATE durak_readiness
+     SET status = 'expired',
+         created_at = NOW() - INTERVAL '31 seconds',
+         expires_at = NOW() - INTERVAL '1 second',
+         finished_at = NOW()
+     WHERE room_id = $1`,
+    [staleRoom.roomId],
+  );
+
+  const firstSearch = await enqueuePlayer({
+    game: "durak",
+    playerId: staleRoom.first,
+  });
+  assert.equal(firstSearch.status, "queued");
+
+  const secondSearch = await enqueuePlayer({
+    game: "durak",
+    playerId: staleRoom.second,
+  });
+  assert.equal(secondSearch.status, "matched");
+  if (secondSearch.status !== "matched") return;
+  assert.notEqual(secondSearch.roomId, staleRoom.roomId);
+
+  await createDurakReadiness(secondSearch.roomId);
+  const newReadiness = await pool?.query<{ status: string; valid_timer: boolean }>(
+    `SELECT status,
+            expires_at > NOW()
+              AND expires_at <= NOW() + INTERVAL '30 seconds' AS valid_timer
+     FROM durak_readiness
+     WHERE room_id = $1`,
+    [secondSearch.roomId],
+  );
+  assert.equal(newReadiness?.rows[0]?.status, "waiting");
+  assert.equal(newReadiness?.rows[0]?.valid_timer, true);
+
+  const firstState = await getDurakReadinessState(
+    secondSearch.roomId,
+    staleRoom.first,
+  );
+  const secondState = await getDurakReadinessState(
+    secondSearch.roomId,
+    staleRoom.second,
+  );
+  assert.equal(firstState.status, "waiting");
+  assert.equal(secondState.status, "waiting");
+  assert.equal(firstState.players.length, 2);
+  assert.equal(secondState.players.length, 2);
+
+  await confirmDurakReady(secondSearch.roomId, staleRoom.first);
+  const stateAfterFirstReady = await getDurakReadinessState(
+    secondSearch.roomId,
+    staleRoom.second,
+  );
+  assert.equal(stateAfterFirstReady.status, "waiting");
+  assert.equal(
+    stateAfterFirstReady.players.find(
+      (player) => player.userId === staleRoom.first,
+    )?.ready,
+    true,
+  );
+  assert.equal(
+    stateAfterFirstReady.players.find(
+      (player) => player.userId === staleRoom.second,
+    )?.ready,
+    false,
+  );
+});
+
 test("expired readiness cannot be activated after timeout", async (t) => {
   if (!dockerAvailable) return t.skip(skipReason);
   const room = await createReadyRoom();
