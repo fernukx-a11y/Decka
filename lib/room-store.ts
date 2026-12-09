@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { inTransactionWithRetry, query } from "@/lib/db";
+import { STALE_LEGACY_DURAK_GAME_PREDICATE } from "@/lib/durak-game-lifecycle";
 import type { PoolClient, QueryResultRow } from "pg";
 
 export type Room = {
@@ -138,9 +139,10 @@ export async function findActiveDurakRoomWithClient(
          r.status = 'ready'
          OR EXISTS (
            SELECT 1
-           FROM durak_games active_game
-           WHERE active_game.room_id = rp.room_id
-             AND active_game.status = 'playing'
+           FROM durak_games dg
+           WHERE dg.room_id = rp.room_id
+             AND dg.status = 'playing'
+             AND NOT ${STALE_LEGACY_DURAK_GAME_PREDICATE}
          )
        )
        AND ($3::varchar IS NULL OR rp.room_id <> $3)
@@ -188,6 +190,7 @@ export async function findActiveDurakRoomWithClient(
            FROM durak_games dg
            WHERE dg.room_id = rp.room_id
              AND dg.status = 'playing'
+             AND NOT ${STALE_LEGACY_DURAK_GAME_PREDICATE}
          )
          OR (
            NOT EXISTS (
@@ -279,6 +282,7 @@ export async function findOtherActiveRoomWithClient(
                FROM durak_games dg
                WHERE dg.room_id = rp.room_id
                  AND dg.status = 'playing'
+                 AND NOT ${STALE_LEGACY_DURAK_GAME_PREDICATE}
              )
            )
          )

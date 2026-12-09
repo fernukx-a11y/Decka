@@ -257,21 +257,24 @@ export async function createDurakReadinessWithClient(
     );
   }
 
-  const existingReadiness = await client.query(
-    "SELECT 1 FROM durak_readiness WHERE room_id = $1",
-    [roomId],
-  );
-  if (existingReadiness.rowCount) return { created: false };
   const existingGame = await client.query(
     "SELECT 1 FROM durak_games WHERE room_id = $1",
     [roomId],
   );
-  if (existingGame.rowCount) {
-    throw new DurakReadinessError(
-      "A game already exists without readiness.",
-      "INVALID_STATE",
-    );
+  const existingReadiness = await client.query<{ status: string }>(
+    "SELECT status FROM durak_readiness WHERE room_id = $1",
+    [roomId],
+  );
+  if (existingGame.rows[0]) {
+    if (!existingReadiness.rows[0]) {
+      throw new DurakReadinessError(
+        "A game already exists without readiness.",
+        "INVALID_STATE",
+      );
+    }
+    return { created: false };
   }
+  if (existingReadiness.rows[0]) return { created: false };
   const recentTransition = await client.query<{ recent: boolean }>(
     `SELECT (
        r.created_at > NOW() - INTERVAL '60 seconds'

@@ -28,6 +28,7 @@ import {
   RoomJoinError,
 } from "@/lib/room-store";
 import {
+  DurakReadinessError,
   cleanupExpiredDurakReadinesses,
   confirmDurakReady,
   createDurakReadiness,
@@ -108,8 +109,25 @@ async function createReadyRoom(game = "durak") {
   return { roomId, first, second };
 }
 
+async function createStartedTestGame(roomId: string) {
+  if (!pool) throw new Error("Test pool is not initialized.");
+  await createDurakReadiness(roomId);
+  const players = await pool.query<{ user_id: string }>(
+    `SELECT user_id::text AS user_id
+     FROM room_players
+     WHERE room_id = $1
+     ORDER BY seat`,
+    [roomId],
+  );
+  if (players.rows.length !== 2) {
+    throw new Error("A test game requires exactly two room players.");
+  }
+  await confirmDurakReady(roomId, players.rows[0].user_id);
+  await confirmDurakReady(roomId, players.rows[1].user_id);
+}
+
 async function assertPlayingGameBlocksMatchmaking(
-  readinessStatus: "expired" | "cancelled",
+  readinessStatus: "started" | "expired" | "cancelled",
   prefix: string,
 ) {
   const room = await createReadyRoom();
@@ -122,12 +140,20 @@ async function assertPlayingGameBlocksMatchmaking(
     (await confirmDurakReady(room.roomId, room.second)).status,
     "started",
   );
-  await pool?.query(
-    `UPDATE durak_readiness
-     SET status = $2, updated_at = NOW(), finished_at = NOW()
-     WHERE room_id = $1`,
-    [room.roomId, readinessStatus],
-  );
+  if (readinessStatus !== "started") {
+    await pool?.query(
+      `UPDATE durak_readiness
+       SET status = $2, updated_at = NOW(), finished_at = NOW()
+       WHERE room_id = $1`,
+      [room.roomId, readinessStatus],
+    );
+    await pool?.query(
+      `UPDATE durak_readiness_players
+       SET ready = FALSE, ready_at = NULL
+       WHERE room_id = $1 AND seat = 1`,
+      [room.roomId],
+    );
+  }
 
   const waitingOpponent = await createTestUser(`${prefix}-opponent`);
   assert.equal(
@@ -239,6 +265,19 @@ test("creates an idempotent private Durak party", async (t) => {
   if (!dockerAvailable) return t.skip(skipReason);
   const room = await createReadyRoom();
 
+  await createDurakReadiness(room.roomId);
+  await pool?.query(
+    `UPDATE durak_readiness_players
+     SET ready = TRUE, ready_at = NOW()
+     WHERE room_id = $1`,
+    [room.roomId],
+  );
+  await pool?.query(
+    `UPDATE durak_readiness
+     SET status = 'started', updated_at = NOW(), finished_at = NOW()
+     WHERE room_id = $1`,
+    [room.roomId],
+  );
   const first = await createDurakGame(room.roomId);
   const second = await createDurakGame(room.roomId);
   assert.equal(first.created, true);
@@ -253,6 +292,55 @@ test("creates an idempotent private Durak party", async (t) => {
   assert.equal(secondState.opponentCardCount, 6);
 });
 
+test("game creation requires both readiness confirmations", async (t) => {
+  if (!dockerAvailable) return t.skip(skipReason);
+  const room = await createReadyRoom();
+
+  await assert.rejects(
+    createDurakGame(room.roomId),
+    (error: unknown) =>
+      error instanceof DurakStoreError &&
+      error.code === "INVALID_STATE",
+  );
+  await createDurakReadiness(room.roomId);
+  await confirmDurakReady(room.roomId, room.first);
+  await assert.rejects(
+    createDurakGame(room.roomId),
+    (error: unknown) =>
+      error instanceof DurakStoreError &&
+      error.code === "INVALID_STATE",
+  );
+  await confirmDurakReady(room.roomId, room.second);
+
+  const game = await pool?.query<{ count: number }>(
+    "SELECT COUNT(*)::integer AS count FROM durak_games WHERE room_id = $1",
+    [room.roomId],
+  );
+  assert.equal(game?.rows[0]?.count, 1);
+});
+
+test("readiness cannot be created for a room with an existing game", async (t) => {
+  if (!dockerAvailable) return t.skip(skipReason);
+  const room = await createReadyRoom();
+  await pool?.query(
+    `INSERT INTO durak_games (room_id, status, phase)
+     VALUES ($1, 'playing', 'attacking')`,
+    [room.roomId],
+  );
+
+  await assert.rejects(
+    createDurakReadiness(room.roomId),
+    (error: unknown) =>
+      error instanceof DurakReadinessError &&
+      error.code === "INVALID_STATE",
+  );
+  const readiness = await pool?.query(
+    "SELECT 1 FROM durak_readiness WHERE room_id = $1",
+    [room.roomId],
+  );
+  assert.equal(readiness?.rowCount, 0);
+});
+
 test("quick matchmaking creates and repeats a party without reset", async (t) => {
   if (!dockerAvailable) return t.skip(skipReason);
   const first = await createTestUser("queue-first");
@@ -263,8 +351,8 @@ test("quick matchmaking creates and repeats a party without reset", async (t) =>
   const matched = await enqueuePlayer({ game: "durak", playerId: second });
   assert.equal(matched.status, "matched");
 
-  await createDurakGame(matched.roomId);
-  await createDurakGame(matched.roomId);
+  await createStartedTestGame(matched.roomId);
+  assert.equal((await createDurakGame(matched.roomId)).created, false);
   const state = await getDurakGameState(matched.roomId, first);
   assert.equal(state.status, "playing");
 });
@@ -272,7 +360,7 @@ test("quick matchmaking creates and repeats a party without reset", async (t) =>
 test("attack, throw and finish_throwing work in PostgreSQL", async (t) => {
   if (!dockerAvailable) return t.skip(skipReason);
   const room = await createReadyRoom();
-  await createDurakGame(room.roomId);
+  await createStartedTestGame(room.roomId);
   const six = { id: "clubs_6", suit: "clubs", rank: 6 };
   await setDeterministicGame(room.roomId, {
     phase: "attacking",
@@ -312,7 +400,7 @@ test("attack, throw and finish_throwing work in PostgreSQL", async (t) => {
 test("defend and finish_defense work and advance the turn", async (t) => {
   if (!dockerAvailable) return t.skip(skipReason);
   const room = await createReadyRoom();
-  await createDurakGame(room.roomId);
+  await createStartedTestGame(room.roomId);
   const attack = { id: "clubs_9", suit: "clubs", rank: 9 };
   const defense = { id: "clubs_10", suit: "clubs", rank: 10 };
   await setDeterministicGame(room.roomId, {
@@ -350,7 +438,7 @@ test("defend and finish_defense work and advance the turn", async (t) => {
 test("take works and preserves the attacker", async (t) => {
   if (!dockerAvailable) return t.skip(skipReason);
   const room = await createReadyRoom();
-  await createDurakGame(room.roomId);
+  await createStartedTestGame(room.roomId);
   const attack = { id: "clubs_9", suit: "clubs", rank: 9 };
   await setDeterministicGame(room.roomId, {
     phase: "defending",
@@ -374,7 +462,7 @@ test("take works and preserves the attacker", async (t) => {
 test("stale and parallel moves cannot apply twice", async (t) => {
   if (!dockerAvailable) return t.skip(skipReason);
   const room = await createReadyRoom();
-  await createDurakGame(room.roomId);
+  await createStartedTestGame(room.roomId);
   await setDeterministicGame(room.roomId, {
     phase: "attacking",
     attackerSeat: 0,
@@ -424,7 +512,7 @@ test("stale and parallel moves cannot apply twice", async (t) => {
 test("invalid move rolls back state, hands and move journal", async (t) => {
   if (!dockerAvailable) return t.skip(skipReason);
   const room = await createReadyRoom();
-  await createDurakGame(room.roomId);
+  await createStartedTestGame(room.roomId);
   await setDeterministicGame(room.roomId, {
     phase: "attacking",
     attackerSeat: 0,
@@ -457,7 +545,7 @@ test("invalid move rolls back state, hands and move journal", async (t) => {
 test("one player cannot act as another and hidden cards stay hidden", async (t) => {
   if (!dockerAvailable) return t.skip(skipReason);
   const room = await createReadyRoom();
-  await createDurakGame(room.roomId);
+  await createStartedTestGame(room.roomId);
 
   await assert.rejects(
     performDurakMove(room.roomId, room.second, {
@@ -630,19 +718,123 @@ test("expired readiness on a playing room blocks another match", async (t) => {
   await assertPlayingGameBlocksMatchmaking("expired", "expired-playing-room");
 });
 
+test("started readiness on a playing room blocks another match", async (t) => {
+  if (!dockerAvailable) return t.skip(skipReason);
+  await assertPlayingGameBlocksMatchmaking("started", "started-playing-room");
+});
+
+test(
+  "legacy game predating expired readiness does not block a fresh match",
+  async (t) => {
+    if (!dockerAvailable) return t.skip(skipReason);
+    const legacyRoom = await createReadyRoom();
+    await createStartedTestGame(legacyRoom.roomId);
+    await pool?.query(
+      `UPDATE durak_games
+       SET started_at = NOW() - INTERVAL '47 minutes',
+           updated_at = NOW() - INTERVAL '46 minutes'
+       WHERE room_id = $1`,
+      [legacyRoom.roomId],
+    );
+    await pool?.query(
+      `UPDATE durak_readiness
+       SET status = 'expired',
+           created_at = NOW() - INTERVAL '46 minutes',
+           expires_at = NOW() - INTERVAL '45 minutes 30 seconds',
+           updated_at = NOW(),
+           finished_at = NOW()
+       WHERE room_id = $1`,
+      [legacyRoom.roomId],
+    );
+    await pool?.query(
+      `UPDATE durak_readiness_players
+       SET ready = (seat = 0),
+           ready_at = CASE WHEN seat = 0
+             THEN NOW() - INTERVAL '46 minutes'
+             ELSE NULL
+           END
+       WHERE room_id = $1`,
+      [legacyRoom.roomId],
+    );
+    const reuseAttempt = await createDurakReadiness(legacyRoom.roomId);
+    assert.equal(reuseAttempt.created, false);
+    const oldReadiness = await pool?.query<{ created_at: Date }>(
+      "SELECT created_at FROM durak_readiness WHERE room_id = $1",
+      [legacyRoom.roomId],
+    );
+    const oldCreatedAt = oldReadiness?.rows[0]?.created_at;
+    if (!oldCreatedAt) throw new Error("Legacy readiness row was not created.");
+
+    const firstSearch = await enqueuePlayer({
+      game: "durak",
+      playerId: legacyRoom.first,
+    });
+    const secondSearch = await enqueuePlayer({
+      game: "durak",
+      playerId: legacyRoom.second,
+    });
+    assert.equal(firstSearch.status, "queued");
+    assert.equal(secondSearch.status, "matched");
+    assert.notEqual(secondSearch.roomId, legacyRoom.roomId);
+    if (!secondSearch.roomId) return;
+
+    const createdReadiness = await createDurakReadiness(secondSearch.roomId);
+    assert.equal(createdReadiness.created, true);
+    const newReadiness = await pool?.query<{
+      status: string;
+      created_at: Date;
+      expires_at: Date;
+    }>(
+      "SELECT status, created_at, expires_at FROM durak_readiness WHERE room_id = $1",
+      [secondSearch.roomId],
+    );
+    const newReadinessRow = newReadiness?.rows[0];
+    if (!newReadinessRow) throw new Error("New readiness row was not created.");
+    assert.equal(newReadinessRow.status, "waiting");
+    assert.equal(
+      newReadinessRow.expires_at.getTime() -
+        newReadinessRow.created_at.getTime(),
+      30_000,
+    );
+    assert.ok(newReadinessRow.created_at > oldCreatedAt);
+
+    await assert.rejects(
+      getDurakGameState(legacyRoom.roomId, legacyRoom.first),
+      (error: unknown) =>
+        error instanceof DurakStoreError &&
+        error.code === "GAME_NOT_FOUND",
+    );
+    const preservedReadiness = await pool?.query<{ created_at: Date }>(
+      "SELECT created_at FROM durak_readiness WHERE room_id = $1",
+      [legacyRoom.roomId],
+    );
+    assert.equal(
+      preservedReadiness?.rows[0]?.created_at.getTime(),
+      oldCreatedAt.getTime(),
+    );
+  },
+);
+
 test(
   "readiness timeout does not rematch a player while their game is still playing",
   async (t) => {
     if (!dockerAvailable) return t.skip(skipReason);
     const room = await createReadyRoom();
-    await createDurakReadiness(room.roomId);
-    await confirmDurakReady(room.roomId, room.first);
-    await createDurakGame(room.roomId);
+    await createStartedTestGame(room.roomId);
     await pool?.query(
       `UPDATE durak_readiness
-       SET created_at = NOW() - INTERVAL '31 seconds',
-           expires_at = NOW() - INTERVAL '1 second'
+       SET status = 'expired',
+           created_at = NOW() - INTERVAL '31 seconds',
+           expires_at = NOW() - INTERVAL '1 second',
+           updated_at = NOW(),
+           finished_at = NOW()
        WHERE room_id = $1`,
+      [room.roomId],
+    );
+    await pool?.query(
+      `UPDATE durak_readiness_players
+       SET ready = FALSE, ready_at = NULL
+       WHERE room_id = $1 AND seat = 1`,
       [room.roomId],
     );
 
@@ -1475,7 +1667,7 @@ test("readiness with mismatched user seats is not restored", async (t) => {
 test("playing room with one participant still blocks another match", async (t) => {
   if (!dockerAvailable) return t.skip(skipReason);
   const staleRoom = await createReadyRoom();
-  await createDurakGame(staleRoom.roomId);
+  await createStartedTestGame(staleRoom.roomId);
   await pool?.query(
     "DELETE FROM room_players WHERE room_id = $1 AND user_id = $2",
     [staleRoom.roomId, staleRoom.second],

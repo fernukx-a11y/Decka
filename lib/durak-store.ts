@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { PoolClient, QueryResultRow } from "pg";
 
 import { inTransaction } from "@/lib/db";
+import { STALE_LEGACY_DURAK_GAME_PREDICATE } from "@/lib/durak-game-lifecycle";
 import {
   applyAttack,
   applyDefense,
@@ -365,16 +366,24 @@ async function loadGameWithClient(
   client: PoolClient,
   roomId: string,
 ): Promise<DurakGameRow | null> {
+  await client.query(
+    `SELECT room_id
+     FROM durak_readiness
+     WHERE room_id = $1
+     FOR SHARE`,
+    [roomId],
+  );
   const { rows } = await client.query<DurakGameRow>(
     `SELECT
-       room_id, status, phase, attacker_seat, defender_seat,
-       trump_suit, trump_card, deck_cards, table_cards, discard_cards,
-       winner_user_id, winner_seat, version,
-       started_at, updated_at, finished_at
-     FROM durak_games
-     WHERE room_id = $1
+       dg.room_id, dg.status, dg.phase, dg.attacker_seat, dg.defender_seat,
+       dg.trump_suit, dg.trump_card, dg.deck_cards, dg.table_cards, dg.discard_cards,
+       dg.winner_user_id, dg.winner_seat, dg.version,
+       dg.started_at, dg.updated_at, dg.finished_at
+     FROM durak_games dg
+     WHERE dg.room_id = $1
+       AND NOT ${STALE_LEGACY_DURAK_GAME_PREDICATE}
      LIMIT 1
-     FOR UPDATE`,
+     FOR UPDATE OF dg`,
     [roomId],
   );
   return rows[0] ?? null;
@@ -538,6 +547,40 @@ export async function createDurakGameWithClient(
 
   const players = await getRoomPlayersWithClient(client, roomId);
   validateRoomPlayers(players);
+
+  const readiness = await client.query<{ status: string }>(
+    `SELECT status
+     FROM durak_readiness
+     WHERE room_id = $1
+     LIMIT 1
+     FOR UPDATE`,
+    [roomId],
+  );
+  if (readiness.rows[0]?.status !== "started") {
+    throw new DurakStoreError(
+      "Both players must confirm readiness before the game starts.",
+      "INVALID_STATE",
+    );
+  }
+
+  const readyPlayers = await client.query<{ ready_count: number }>(
+    `SELECT COUNT(*)::integer AS ready_count
+     FROM room_players rp
+     INNER JOIN durak_readiness_players drp
+       ON drp.room_id = rp.room_id
+      AND drp.user_id = rp.user_id
+      AND drp.seat = rp.seat
+     WHERE rp.room_id = $1
+       AND drp.ready IS TRUE
+       AND drp.ready_at IS NOT NULL`,
+    [roomId],
+  );
+  if (readyPlayers.rows[0]?.ready_count !== 2) {
+    throw new DurakStoreError(
+      "Both room participants must confirm readiness before the game starts.",
+      "INVALID_STATE",
+    );
+  }
 
   const existing = await client.query<{ room_id: string }>(
     "SELECT room_id FROM durak_games WHERE room_id = $1 LIMIT 1",
