@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { createRoom } from "@/lib/room-store";
+import { createRoom, RoomJoinError } from "@/lib/room-store";
 import { getSessionUserId } from "@/lib/session";
 
 export async function POST(request: Request) {
@@ -28,6 +28,12 @@ export async function POST(request: Request) {
     });
     return NextResponse.json(room, { status: 201 });
   } catch (error) {
+    if (error instanceof RoomJoinError) {
+      return NextResponse.json(
+        { error: error.message },
+        { status: error.statusCode },
+      );
+    }
     console.error("Room creation failed.", error);
     return NextResponse.json(
       { error: "Room creation failed. Please try again." },

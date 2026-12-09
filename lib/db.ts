@@ -78,3 +78,26 @@ export async function inTransaction<T>(
     client.release();
   }
 }
+
+export async function inTransactionWithRetry<T>(
+  work: (client: PoolClient) => Promise<T>,
+  maxAttempts = 3,
+): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await inTransaction(work);
+    } catch (error) {
+      const code =
+        typeof error === "object" && error !== null && "code" in error
+          ? error.code
+          : null;
+      if (
+        (code !== "40P01" && code !== "40001") ||
+        attempt >= maxAttempts
+      ) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, attempt * 25));
+    }
+  }
+}

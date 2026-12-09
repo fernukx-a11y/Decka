@@ -4,6 +4,10 @@ import { LoaderCircle } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { DurakTable } from "@/components/durak-table";
+import {
+  createRequestSequence,
+  createSequentialPoll,
+} from "@/lib/client-request-control";
 
 type ReadinessPlayer = {
   userId: string;
@@ -44,8 +48,9 @@ export function DurakReadiness({
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
+  const latestRequest = useRef(createRequestSequence());
 
-  async function loadState() {
+  async function loadState(isCurrent: () => boolean) {
     try {
       const response = await fetch(`/api/rooms/${roomId}/readiness`, {
         credentials: "same-origin",
@@ -59,6 +64,7 @@ export function DurakReadiness({
       }
       const nextState =
         (await response.json()) as DurakReadinessPublicState;
+      if (!isCurrent()) return;
       setState(nextState);
       setError("");
       if (
@@ -69,6 +75,7 @@ export function DurakReadiness({
         window.location.href = `/rooms/${nextState.newRoomId}`;
       }
     } catch (reason) {
+      if (!isCurrent()) return;
       setError(
         reason instanceof Error
           ? reason.message
@@ -78,14 +85,37 @@ export function DurakReadiness({
   }
 
   useEffect(() => {
-    void loadState();
-    const timer = window.setInterval(() => void loadState(), 1000);
-    return () => window.clearInterval(timer);
+    let disposed = false;
+    const poll = async () => {
+      if (disposed) return;
+      const requestId = latestRequest.current.next();
+      await loadState(
+        () => !disposed && latestRequest.current.isCurrent(requestId),
+      );
+    };
+    const poller = createSequentialPoll(
+      poll,
+      1000,
+      (callback, delay) => window.setTimeout(callback, delay),
+      (timer) => window.clearTimeout(timer),
+    );
+    poller.start();
+    return () => {
+      disposed = true;
+      poller.stop();
+    };
   }, [roomId]);
+
+  useEffect(() => {
+    if (state?.outcome !== "left") return;
+    const timer = window.setTimeout(() => window.location.replace("/"), 1200);
+    return () => window.clearTimeout(timer);
+  }, [state?.outcome]);
 
   async function confirmReady() {
     if (submittingRef.current) return;
     submittingRef.current = true;
+    const requestId = latestRequest.current.next();
     setSubmitting(true);
     setError("");
     try {
@@ -103,6 +133,7 @@ export function DurakReadiness({
       }
       const nextState =
         (await response.json()) as DurakReadinessPublicState;
+      if (!latestRequest.current.isCurrent(requestId)) return;
       setState(nextState);
       if (
         nextState.outcome === "matched" &&
@@ -112,11 +143,13 @@ export function DurakReadiness({
         window.location.href = `/rooms/${nextState.newRoomId}`;
       }
     } catch (reason) {
-      setError(
-        reason instanceof Error
-          ? reason.message
-          : "Не удалось подтвердить готовность.",
-      );
+      if (latestRequest.current.isCurrent(requestId)) {
+        setError(
+          reason instanceof Error
+            ? reason.message
+            : "Не удалось подтвердить готовность.",
+        );
+      }
     } finally {
       submittingRef.current = false;
       setSubmitting(false);

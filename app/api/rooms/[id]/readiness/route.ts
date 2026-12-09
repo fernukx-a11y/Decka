@@ -1,13 +1,11 @@
 import { NextResponse } from "next/server";
 
 import {
-  cleanupExpiredDurakReadinesses,
   confirmDurakReady,
-  createDurakReadiness,
   DurakReadinessError,
   getDurakReadinessState,
+  type DurakReadinessPublicState,
 } from "@/lib/durak-readiness-store";
-import { getRoomById } from "@/lib/room-store";
 import { getSessionUserId } from "@/lib/session";
 
 function readinessErrorResponse(error: DurakReadinessError) {
@@ -34,6 +32,68 @@ function readinessErrorResponse(error: DurakReadinessError) {
         { error: "Readiness state is invalid." },
         { status: 409 },
       );
+  }
+}
+
+type ReadinessApiDependencies = {
+  getState: (
+    roomId: string,
+    userId: string,
+  ) => Promise<DurakReadinessPublicState>;
+  confirmReady: (
+    roomId: string,
+    userId: string,
+  ) => Promise<DurakReadinessPublicState>;
+};
+
+const readinessApiDependencies: ReadinessApiDependencies = {
+  getState: getDurakReadinessState,
+  confirmReady: confirmDurakReady,
+};
+
+export async function getReadinessResponse(
+  userId: string | null,
+  roomId: string,
+  dependencies = readinessApiDependencies,
+) {
+  if (!userId) {
+    return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
+  }
+  try {
+    return NextResponse.json(await dependencies.getState(roomId, userId));
+  } catch (error) {
+    if (error instanceof DurakReadinessError) {
+      return readinessErrorResponse(error);
+    }
+    logReadinessError("get", error);
+    return NextResponse.json(
+      { error: "Readiness state is temporarily unavailable." },
+      { status: 503 },
+    );
+  }
+}
+
+export async function postReadinessResponse(
+  userId: string | null,
+  roomId: string,
+  dependencies = readinessApiDependencies,
+) {
+  if (!userId) {
+    return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
+  }
+  try {
+    return NextResponse.json(
+      await dependencies.confirmReady(roomId, userId),
+    );
+  } catch (error) {
+    if (error instanceof DurakReadinessError) {
+      return readinessErrorResponse(error);
+    }
+    logReadinessError("post", error);
+    return NextResponse.json(
+      { error: "Readiness could not be updated." },
+      { status: 503 },
+    );
   }
 }
 
@@ -68,38 +128,7 @@ export async function GET(
   }
 
   const { id } = await params;
-  try {
-    await cleanupExpiredDurakReadinesses();
-    const room = await getRoomById(id);
-    if (!room) {
-      return NextResponse.json({ error: "Room not found." }, { status: 404 });
-    }
-    if (room.game !== "durak") {
-      return NextResponse.json(
-        { error: "This room is not a Durak game." },
-        { status: 400 },
-      );
-    }
-    if (room.status !== "ready") {
-      return NextResponse.json(
-        { error: "Room is waiting for the second player." },
-        { status: 409 },
-      );
-    }
-
-    await createDurakReadiness(id);
-    const state = await getDurakReadinessState(id, userId);
-    return NextResponse.json(state);
-  } catch (error) {
-    if (error instanceof DurakReadinessError) {
-      return readinessErrorResponse(error);
-    }
-    logReadinessError("get", error);
-    return NextResponse.json(
-      { error: "Readiness state is temporarily unavailable." },
-      { status: 503 },
-    );
-  }
+  return getReadinessResponse(userId, id);
 }
 
 export async function POST(
@@ -126,30 +155,5 @@ export async function POST(
     );
   }
 
-  try {
-    await cleanupExpiredDurakReadinesses();
-    const room = await getRoomById(id);
-    if (!room) {
-      return NextResponse.json({ error: "Room not found." }, { status: 404 });
-    }
-    if (room.game !== "durak" || room.status !== "ready") {
-      return NextResponse.json(
-        { error: "Readiness is not available for this room." },
-        { status: 409 },
-      );
-    }
-
-    await createDurakReadiness(id);
-    const state = await confirmDurakReady(id, userId);
-    return NextResponse.json(state);
-  } catch (error) {
-    if (error instanceof DurakReadinessError) {
-      return readinessErrorResponse(error);
-    }
-    logReadinessError("post", error);
-    return NextResponse.json(
-      { error: "Readiness could not be updated." },
-      { status: 503 },
-    );
-  }
+  return postReadinessResponse(userId, id);
 }

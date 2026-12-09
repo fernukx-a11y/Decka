@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
-    "test": "tsx --test lib/durak-engine.test.ts lib/durak-store.test.ts test/durak-api.unit.test.ts test/database-url-guard.ts",
+    "test": "tsx --test lib/durak-engine.test.ts lib/durak-store.test.ts test/client-request-control.test.ts test/durak-api.unit.test.ts test/database-url-guard.ts",
     "test:integration": "tsx --test --test-concurrency=1 test/durak-store.integration.test.ts",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate"

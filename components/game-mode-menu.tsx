@@ -1,9 +1,14 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Users, Zap, LoaderCircle } from "lucide-react";
 import type { GameDefinition } from "@/lib/games";
+import {
+  createRequestSequence,
+  createSequentialPoll,
+} from "@/lib/client-request-control";
 import { useAppAuth } from "@/components/app-shell";
+import type { DurakReadinessPublicState } from "@/components/durak-readiness";
 
 type MatchmakingResult = {
   status: "queued" | "matched" | "cancelled" | "expired";
@@ -27,6 +32,43 @@ export function getMatchmakingRoomId(
   return null;
 }
 
+export function hasConfirmedReadinessParticipants(
+  state: DurakReadinessPublicState,
+  roomId: string,
+): boolean {
+  const distinctUsers = new Set(state.players.map((player) => player.userId));
+  const distinctSeats = new Set(state.players.map((player) => player.seat));
+  const activeState =
+    state.status === "started" ||
+    (state.status === "waiting" && state.remainingSeconds > 0);
+
+  return (
+    state.roomId === roomId &&
+    activeState &&
+    state.players.length === 2 &&
+    distinctUsers.size === 2 &&
+    distinctSeats.size === 2 &&
+    state.players.every((player) => player.seat === 0 || player.seat === 1)
+  );
+}
+
+async function verifyMatchmakingRoom(roomId: string) {
+  const response = await fetch(`/api/rooms/${roomId}/readiness`, {
+    credentials: "same-origin",
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    throw new Error(
+      await getApiError(response, "Не удалось подтвердить участников комнаты."),
+    );
+  }
+
+  const state = (await response.json()) as DurakReadinessPublicState;
+  if (!hasConfirmedReadinessParticipants(state, roomId)) {
+    throw new Error("Сервер не подтвердил наличие двух участников.");
+  }
+}
+
 export function GameModeMenu({ game }: { game: GameDefinition }) {
   const { status: authStatus, error: authError } = useAppAuth();
   const isAuthenticated = authStatus === "authenticated";
@@ -34,15 +76,25 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
   const [queueId, setQueueId] = useState<string | null>(null);
   const [roomId, setRoomId] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [creatingPrivateRoom, setCreatingPrivateRoom] = useState(false);
+  const [cancelingSearch, setCancelingSearch] = useState(false);
+  const searchGeneration = useRef(createRequestSequence());
+  const searchActive = useRef(false);
+  const privateRoomPending = useRef(false);
+  const cancelingSearchRef = useRef(false);
 
   useEffect(() => {
     if (!isAuthenticated || !searching || !queueId) return;
 
-    const timer = window.setInterval(async () => {
+    let disposed = false;
+    const generation = searchGeneration.current.current();
+    const poll = async () => {
+      if (disposed || !searchGeneration.current.isCurrent(generation)) return;
       try {
         const response = await fetch(`/api/matchmaking/${queueId}`, {
           credentials: "same-origin",
         });
+        if (disposed || !searchGeneration.current.isCurrent(generation)) return;
         if (!response.ok) {
           throw new Error(
             await getApiError(response, "Не удалось проверить поиск соперника."),
@@ -50,40 +102,62 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
         }
         const data = (await response.json()) as MatchmakingResult;
         if (data.status === "matched" && data.roomId) {
+          await verifyMatchmakingRoom(data.roomId);
+          if (disposed || !searchGeneration.current.isCurrent(generation)) return;
           setRoomId(data.roomId);
+          searchActive.current = false;
           setSearching(false);
-          window.clearInterval(timer);
         } else if (data.status === "cancelled") {
           if (data.roomId) {
+            await verifyMatchmakingRoom(data.roomId);
+            if (disposed || !searchGeneration.current.isCurrent(generation)) return;
             setRoomId(data.roomId);
+            searchActive.current = false;
             setSearching(false);
-            window.clearInterval(timer);
             return;
           }
+          searchActive.current = false;
           setSearching(false);
           setError("Поиск соперника отменён.");
-          window.clearInterval(timer);
         } else if (data.status === "expired") {
+          searchActive.current = false;
           setSearching(false);
           setError("Время поиска истекло. Начните новый поиск.");
-          window.clearInterval(timer);
         }
       } catch (reason) {
+        if (disposed || !searchGeneration.current.isCurrent(generation)) return;
+        searchActive.current = false;
         setSearching(false);
         setError(reason instanceof Error ? reason.message : "Ошибка поиска.");
-        window.clearInterval(timer);
       }
-    }, 1000);
+    };
+    const poller = createSequentialPoll(
+      poll,
+      1000,
+      (callback, delay) => window.setTimeout(callback, delay),
+      (timer) => window.clearTimeout(timer),
+    );
+    poller.start(1000);
 
-    return () => window.clearInterval(timer);
+    return () => {
+      disposed = true;
+      poller.stop();
+    };
   }, [isAuthenticated, queueId, searching]);
 
   async function startQuickSearch() {
+    if (
+      searchActive.current ||
+      privateRoomPending.current ||
+      cancelingSearchRef.current
+    ) return;
     if (!isAuthenticated) {
       setError(authError || "Войдите в аккаунт, чтобы начать игру.");
       return;
     }
 
+    searchActive.current = true;
+    const generation = searchGeneration.current.next();
     setError("");
     setRoomId(null);
     setQueueId(null);
@@ -101,6 +175,7 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
       });
 
       const data = (await response.json()) as MatchmakingResult;
+      if (!searchGeneration.current.isCurrent(generation)) return;
       if (!response.ok) {
         throw new Error(data.error || "Поиск соперника недоступен.");
       }
@@ -108,21 +183,33 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
       setQueueId(data.queueId ?? null);
       const existingRoomId = getMatchmakingRoomId(data);
       if (existingRoomId) {
+        await verifyMatchmakingRoom(existingRoomId);
+        if (!searchGeneration.current.isCurrent(generation)) return;
         setRoomId(existingRoomId);
+        searchActive.current = false;
         setSearching(false);
       } else if (data.status === "cancelled") {
+        searchActive.current = false;
         setSearching(false);
-        setError("Вы уже находитесь в активной комнате.");
+        setError("Поиск отменён. Попробуйте начать новый поиск.");
       } else if (data.status !== "queued" || !data.queueId) {
         throw new Error("Сервер не подтвердил постановку в очередь.");
       }
     } catch (reason) {
+      if (!searchGeneration.current.isCurrent(generation)) return;
+      searchActive.current = false;
       setSearching(false);
       setError(reason instanceof Error ? reason.message : "Произошла ошибка.");
     }
   }
 
   async function cancelSearch() {
+    if (!searchActive.current || cancelingSearch) return;
+    const generation = searchGeneration.current.next();
+    searchActive.current = false;
+    cancelingSearchRef.current = true;
+    setCancelingSearch(true);
+    setSearching(false);
     if (queueId && isAuthenticated) {
       try {
         const response = await fetch(`/api/matchmaking/${queueId}`, {
@@ -134,25 +221,40 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
           throw new Error(data.error || "Не удалось отменить поиск.");
         }
         if (data.status === "matched" && data.roomId) {
+          await verifyMatchmakingRoom(data.roomId);
+          if (!searchGeneration.current.isCurrent(generation)) return;
           setRoomId(data.roomId);
-          setSearching(false);
           return;
         }
       } catch (reason) {
+        if (!searchGeneration.current.isCurrent(generation)) return;
+        searchActive.current = true;
+        setSearching(true);
         setError(reason instanceof Error ? reason.message : "Ошибка отмены.");
         return;
+      } finally {
+        cancelingSearchRef.current = false;
+        setCancelingSearch(false);
       }
     }
     setQueueId(null);
-    setSearching(false);
+    cancelingSearchRef.current = false;
+    setCancelingSearch(false);
   }
 
   async function createPrivateRoom() {
+    if (
+      searchActive.current ||
+      privateRoomPending.current ||
+      cancelingSearchRef.current
+    ) return;
     if (!isAuthenticated) {
       setError(authError || "Войдите в аккаунт, чтобы создать комнату.");
       return;
     }
 
+    privateRoomPending.current = true;
+    setCreatingPrivateRoom(true);
     setError("");
     try {
       const response = await fetch("/api/rooms", {
@@ -175,6 +277,9 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
       window.location.href = `/rooms/${data.id}`;
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Произошла ошибка.");
+    } finally {
+      privateRoomPending.current = false;
+      setCreatingPrivateRoom(false);
     }
   }
 
@@ -209,7 +314,12 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
           className="mode-card"
           type="button"
           onClick={startQuickSearch}
-          disabled={!isAuthenticated}
+          disabled={
+            !isAuthenticated ||
+            searching ||
+            creatingPrivateRoom ||
+            cancelingSearch
+          }
         >
           <span className="mode-icon">
             {searching ? (
@@ -227,15 +337,19 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
             </small>
           </span>
           {searching ? (
-            <span
-              className="cancel-label"
-              onClick={(event) => {
-                event.stopPropagation();
-                void cancelSearch();
-              }}
-            >
-              Отменить
-            </span>
+            queueId ? (
+              <span
+                className="cancel-label"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void cancelSearch();
+                }}
+              >
+                Отменить
+              </span>
+            ) : (
+              <span className="cancel-label">Подключаемся...</span>
+            )
           ) : (
             <span className="mode-arrow">→</span>
           )}
@@ -245,7 +359,12 @@ export function GameModeMenu({ game }: { game: GameDefinition }) {
           className="mode-card"
           type="button"
           onClick={createPrivateRoom}
-          disabled={!isAuthenticated}
+          disabled={
+            !isAuthenticated ||
+            searching ||
+            creatingPrivateRoom ||
+            cancelingSearch
+          }
         >
           <span className="mode-icon">
             <Users size={24} />

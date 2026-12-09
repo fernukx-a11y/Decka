@@ -1,11 +1,15 @@
 import type { PoolClient, QueryResultRow } from "pg";
 
-import { inTransaction } from "@/lib/db";
+import { inTransactionWithRetry } from "@/lib/db";
 import {
   createDurakGameWithClient,
 } from "@/lib/durak-store";
 import {
+  expireIncompleteDurakReadinessWithClient,
+  findActiveDurakRoomWithClient,
+  findOtherActiveRoomWithClient,
   insertRoomWithClient,
+  lockDurakActivityWithClient,
   newRoomCode,
 } from "@/lib/room-store";
 
@@ -107,6 +111,43 @@ async function lockReadinessWithClient(
   return rows[0] ?? null;
 }
 
+async function assertDurakRoomParticipantWithClient(
+  client: PoolClient,
+  roomId: string,
+  userId: string,
+): Promise<void> {
+  const room = await client.query<{ game: string }>(
+    `SELECT game
+     FROM rooms
+     WHERE id = $1
+     FOR UPDATE`,
+    [roomId],
+  );
+  if (!room.rows[0]) {
+    throw new DurakReadinessError("Room not found.", "ROOM_NOT_FOUND");
+  }
+  if (room.rows[0].game !== "durak") {
+    throw new DurakReadinessError(
+      "Room is not a Durak room.",
+      "INVALID_STATE",
+    );
+  }
+
+  const participant = await client.query(
+    `SELECT 1
+     FROM room_players
+     WHERE room_id = $1 AND user_id = $2 AND seat IN (0, 1)
+     FOR KEY SHARE`,
+    [roomId, userId],
+  );
+  if (!participant.rowCount) {
+    throw new DurakReadinessError(
+      "User is not a participant in this room.",
+      "NOT_PARTICIPANT",
+    );
+  }
+}
+
 async function getReadinessPlayersWithClient(
   client: PoolClient,
   roomId: string,
@@ -169,25 +210,6 @@ async function validateReadinessPlayerSeats(
   return { roomPlayers, readinessPlayers };
 }
 
-async function findMatchedNewRoom(
-  client: PoolClient,
-  userId: string,
-  oldRoomId: string,
-): Promise<string | null> {
-  const { rows } = await client.query<{ room_id: string }>(
-    `SELECT room_id
-     FROM matchmaking_queue
-     WHERE user_id = $1
-       AND status = 'matched'
-       AND room_id IS NOT NULL
-       AND room_id <> $2
-     ORDER BY updated_at DESC
-     LIMIT 1`,
-    [userId, oldRoomId],
-  );
-  return rows[0]?.room_id ?? null;
-}
-
 export async function createDurakReadinessWithClient(
   client: PoolClient,
   roomId: string,
@@ -216,7 +238,10 @@ export async function createDurakReadinessWithClient(
     );
   }
   if (roomResult.rows[0].status !== "ready") {
-    return { created: false };
+    throw new DurakReadinessError(
+      "Room is not ready for readiness.",
+      "ROOM_NOT_READY",
+    );
   }
 
   const roomPlayers = await getRoomPlayersWithClient(client, roomId);
@@ -229,6 +254,42 @@ export async function createDurakReadinessWithClient(
     throw new DurakReadinessError(
       "Room players do not have seats 0 and 1.",
       "INVALID_STATE",
+    );
+  }
+
+  const existingReadiness = await client.query(
+    "SELECT 1 FROM durak_readiness WHERE room_id = $1",
+    [roomId],
+  );
+  if (existingReadiness.rowCount) return { created: false };
+  const existingGame = await client.query(
+    "SELECT 1 FROM durak_games WHERE room_id = $1",
+    [roomId],
+  );
+  if (existingGame.rowCount) {
+    throw new DurakReadinessError(
+      "A game already exists without readiness.",
+      "INVALID_STATE",
+    );
+  }
+  const recentTransition = await client.query<{ recent: boolean }>(
+    `SELECT (
+       r.created_at > NOW() - INTERVAL '60 seconds'
+       OR EXISTS (
+         SELECT 1
+         FROM room_players
+         WHERE room_id = r.id
+           AND joined_at > NOW() - INTERVAL '60 seconds'
+       )
+     ) AS recent
+     FROM rooms r
+     WHERE r.id = $1`,
+    [roomId],
+  );
+  if (!recentTransition.rows[0]?.recent) {
+    throw new DurakReadinessError(
+      "Room readiness recovery window has expired.",
+      "ROOM_NOT_READY",
     );
   }
 
@@ -264,17 +325,15 @@ export async function createDurakReadinessWithClient(
 export async function createDurakReadiness(
   roomId: string,
 ): Promise<{ created: boolean }> {
-  return inTransaction((client) =>
-    createDurakReadinessWithClient(client, roomId),
-  );
+  return inTransactionWithRetry(async (client) => {
+    await lockDurakActivityWithClient(client);
+    return createDurakReadinessWithClient(client, roomId);
+  });
 }
 
 export async function cleanupExpiredDurakReadinesses(): Promise<number> {
-  return inTransaction(async (client) => {
-    await client.query(
-      "SELECT pg_advisory_xact_lock(hashtext($1), hashtext('1v1'))",
-      ["durak-readiness-cleanup"],
-    );
+  return inTransactionWithRetry(async (client) => {
+    await lockDurakActivityWithClient(client);
     const { rows } = await client.query<{ room_id: string }>(
       `SELECT room_id
        FROM durak_readiness
@@ -289,6 +348,7 @@ export async function cleanupExpiredDurakReadinesses(): Promise<number> {
            )
          )
        ORDER BY expires_at
+         LIMIT 100
        FOR UPDATE SKIP LOCKED`,
     );
 
@@ -327,11 +387,6 @@ async function matchReadyPlayerWithClient(
   oldRoomId: string,
 ): Promise<string | null> {
   await client.query(
-    "SELECT pg_advisory_xact_lock(hashtext($1), hashtext('1v1'))",
-    ["durak"],
-  );
-
-  await client.query(
     `UPDATE matchmaking_queue
      SET status = 'expired', updated_at = NOW()
      WHERE user_id = $1
@@ -351,34 +406,24 @@ async function matchReadyPlayerWithClient(
     [readyUserId],
   );
 
-  const activeReadyRoom = await client.query<{ room_id: string }>(
-    `SELECT rp.room_id
-     FROM room_players rp
-     INNER JOIN rooms r ON r.id = rp.room_id
-     WHERE rp.user_id = $1
-       AND r.game = 'durak'
-       AND r.status = 'ready'
-       AND rp.room_id <> $2
-       AND (
-         EXISTS (
-           SELECT 1
-           FROM durak_readiness dr
-           WHERE dr.room_id = rp.room_id
-             AND dr.status = 'waiting'
-             AND dr.expires_at > NOW()
-         )
-         OR EXISTS (
-           SELECT 1
-           FROM durak_games dg
-           WHERE dg.room_id = rp.room_id
-             AND dg.status = 'playing'
-         )
-       )
-     LIMIT 1
-     FOR SHARE`,
-    [readyUserId, oldRoomId],
+  await expireIncompleteDurakReadinessWithClient(client, {
+    userId: readyUserId,
+    game: "durak",
+  });
+  const activeReadyRoom = await findOtherActiveRoomWithClient(
+    client,
+    readyUserId,
+    oldRoomId,
   );
-  if (activeReadyRoom.rows[0]) return null;
+  if (activeReadyRoom) {
+    await client.query(
+      `UPDATE matchmaking_queue
+       SET status = 'cancelled', updated_at = NOW()
+       WHERE user_id = $1 AND status = 'queued'`,
+      [readyUserId],
+    );
+    return null;
+  }
 
   if (!existingQueue.rows[0]) {
     await client.query(
@@ -413,33 +458,23 @@ async function matchReadyPlayerWithClient(
 
   if (!candidate.rows[0]) return null;
 
-  const candidateActiveRoom = await client.query<{ room_id: string }>(
-    `SELECT rp.room_id
-     FROM room_players rp
-     INNER JOIN rooms r ON r.id = rp.room_id
-     WHERE rp.user_id = $1
-       AND r.game = 'durak'
-       AND r.status = 'ready'
-       AND (
-         EXISTS (
-           SELECT 1
-           FROM durak_readiness dr
-           WHERE dr.room_id = rp.room_id
-             AND dr.status = 'waiting'
-             AND dr.expires_at > NOW()
-         )
-         OR EXISTS (
-           SELECT 1
-           FROM durak_games dg
-           WHERE dg.room_id = rp.room_id
-             AND dg.status = 'playing'
-         )
-       )
-     LIMIT 1
-     FOR SHARE`,
-    [candidate.rows[0].user_id],
+  await expireIncompleteDurakReadinessWithClient(client, {
+    userId: candidate.rows[0].user_id,
+    game: "durak",
+  });
+  const candidateActiveRoom = await findOtherActiveRoomWithClient(
+    client,
+    candidate.rows[0].user_id,
   );
-  if (candidateActiveRoom.rows[0]) return null;
+  if (candidateActiveRoom) {
+    await client.query(
+      `UPDATE matchmaking_queue
+       SET status = 'cancelled', updated_at = NOW()
+       WHERE id = $1 AND status = 'queued'`,
+      [candidate.rows[0].id],
+    );
+    return null;
+  }
 
   const newRoomId = newRoomCode();
   await insertRoomWithClient(client, {
@@ -530,7 +565,12 @@ async function reconcileReadinessWithClient(
     }
   }
 
-  newRoomId = await findMatchedNewRoom(client, viewerId, roomId);
+  const activeNewRoom = await findActiveDurakRoomWithClient(client, {
+    userId: viewerId,
+    game: "durak",
+    excludeRoomId: roomId,
+  });
+  newRoomId = activeNewRoom?.room_id ?? null;
   return { readiness, players, newRoomId };
 }
 
@@ -538,21 +578,10 @@ export async function getDurakReadinessState(
   roomId: string,
   userId: string,
 ): Promise<DurakReadinessPublicState> {
-  return inTransaction(async (client) => {
-    const viewer = await client.query<{ seat: number }>(
-      `SELECT seat
-       FROM room_players
-       WHERE room_id = $1 AND user_id = $2
-       LIMIT 1
-       FOR KEY SHARE`,
-      [roomId, userId],
-    );
-    if (viewer.rows[0]?.seat !== 0 && viewer.rows[0]?.seat !== 1) {
-      throw new DurakReadinessError(
-        "User is not a participant in this room.",
-        "NOT_PARTICIPANT",
-      );
-    }
+  return inTransactionWithRetry(async (client) => {
+    await lockDurakActivityWithClient(client);
+    await assertDurakRoomParticipantWithClient(client, roomId, userId);
+    await createDurakReadinessWithClient(client, roomId);
 
     await client.query(
       `UPDATE durak_readiness_players
@@ -621,7 +650,10 @@ export async function confirmDurakReady(
   roomId: string,
   userId: string,
 ): Promise<DurakReadinessPublicState> {
-  return inTransaction(async (client) => {
+  return inTransactionWithRetry(async (client) => {
+    await lockDurakActivityWithClient(client);
+    await assertDurakRoomParticipantWithClient(client, roomId, userId);
+    await createDurakReadinessWithClient(client, roomId);
     const readiness = await lockReadinessWithClient(client, roomId);
     if (!readiness) {
       throw new DurakReadinessError(
@@ -640,21 +672,6 @@ export async function confirmDurakReady(
         reconciled,
         roomId,
         userId,
-      );
-    }
-
-    const viewer = await client.query<{ seat: number }>(
-      `SELECT seat
-       FROM room_players
-       WHERE room_id = $1 AND user_id = $2
-       LIMIT 1
-       FOR KEY SHARE`,
-      [roomId, userId],
-    );
-    if (viewer.rows[0]?.seat !== 0 && viewer.rows[0]?.seat !== 1) {
-      throw new DurakReadinessError(
-        "User is not a participant in this room.",
-        "NOT_PARTICIPANT",
       );
     }
 
