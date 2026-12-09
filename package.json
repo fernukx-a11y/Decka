@@ -7,6 +7,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
+    "test": "tsx --test lib/durak-engine.test.ts lib/durak-store.test.ts test/durak-api.unit.test.ts test/database-url-guard.ts",
+    "test:integration": "tsx --test --test-concurrency=1 test/durak-store.integration.test.ts",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate"
   },
@@ -23,6 +25,7 @@
     "react-dom": "19.2.3"
   },
   "devDependencies": {
+    "@testcontainers/postgresql": "^12.2.2",
     "@types/node": "22.10.2",
     "@types/pg": "^8.23.1",
     "@types/react": "19.0.3",
@@ -31,6 +34,8 @@
     "drizzle-kit": "^0.31.11",
     "eslint": "9.17.0",
     "eslint-config-next": "16.1.1",
+    "testcontainers": "^12.2.2",
+    "tsx": "^4.23.15",
     "typescript": "5.7.2"
   }
 }

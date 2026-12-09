@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { enqueuePlayer } from "@/lib/room-store";
+import { createDurakGame, DurakStoreError } from "@/lib/durak-store";
 import { getSessionUserId } from "@/lib/session";
 
 export async function POST(request: Request) {
@@ -21,8 +22,28 @@ export async function POST(request: Request) {
       game: body.game,
       playerId: userId,
     });
+    if (result.status === "matched") {
+      await createDurakGame(result.roomId);
+    }
     return NextResponse.json(result);
   } catch (error) {
+    if (error instanceof DurakStoreError) {
+      if (error.code === "ROOM_NOT_FOUND") {
+        return NextResponse.json(
+          { error: "Room not found." },
+          { status: 404 },
+        );
+      }
+      if (
+        error.code === "ROOM_NOT_READY" ||
+        error.code === "INVALID_STATE"
+      ) {
+        return NextResponse.json(
+          { error: "Game state is invalid." },
+          { status: 409 },
+        );
+      }
+    }
     console.error("Matchmaking failed.", error);
     return NextResponse.json(
       { error: "Matchmaking is temporarily unavailable." },

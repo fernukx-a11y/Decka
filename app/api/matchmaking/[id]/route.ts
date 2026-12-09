@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { cancelQueueEntry, getQueueStatus } from "@/lib/room-store";
+import { createDurakGame, DurakStoreError } from "@/lib/durak-store";
 import { getSessionUserId } from "@/lib/session";
 
 export async function GET(
@@ -19,6 +20,29 @@ export async function GET(
   }
 
   if (entry.status === "matched" && entry.roomId) {
+    try {
+      await createDurakGame(entry.roomId);
+    } catch (error) {
+      if (error instanceof DurakStoreError) {
+        if (error.code === "INVALID_STATE") {
+          return NextResponse.json(
+            { error: "Game state is invalid." },
+            { status: 409 },
+          );
+        }
+        if (error.code === "ROOM_NOT_FOUND") {
+          return NextResponse.json(
+            { error: "Room not found." },
+            { status: 404 },
+          );
+        }
+      }
+      console.error("Failed to initialize matched Durak game.");
+      return NextResponse.json(
+        { error: "Game state is temporarily unavailable." },
+        { status: 503 },
+      );
+    }
     return NextResponse.json({
       status: "matched",
       roomId: entry.roomId,

@@ -4,6 +4,7 @@ import { notFound } from "next/navigation";
 import { getRoomById, getRoomPlayers } from "@/lib/room-store";
 import { getSessionUserId } from "@/lib/session";
 import { CopyRoomLinkButton, JoinRoomButton } from "@/components/room-actions";
+import { DurakTable } from "@/components/durak-table";
 
 export default async function RoomPage({
   params,
@@ -20,6 +21,29 @@ export default async function RoomPage({
   const firstPlayer = players[0];
   const secondPlayer = players[1];
   const isPlayer = viewerId ? room.playerIds.includes(viewerId) : false;
+
+  if (
+    room.game === "durak" &&
+    room.status === "ready" &&
+    isPlayer &&
+    viewerId
+  ) {
+    return (
+      <div className="page durak-page">
+        <DurakTable
+          roomId={room.id}
+          viewerId={viewerId}
+          players={players.map((player) => ({
+            id: player.id,
+            firstName: player.firstName,
+            lastName: player.lastName,
+            photoUrl: player.photoUrl,
+            seat: player.seat,
+          }))}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="page room-page">
