@@ -501,7 +501,15 @@ export async function createDurakGame(
   roomId: string,
 ): Promise<{ created: boolean }> {
   return inTransaction(async (client) => {
-    const roomResult = await client.query<{
+    return createDurakGameWithClient(client, roomId);
+  });
+}
+
+export async function createDurakGameWithClient(
+  client: PoolClient,
+  roomId: string,
+): Promise<{ created: boolean }> {
+  const roomResult = await client.query<{
       game: string;
       status: "waiting" | "ready";
     }>(
@@ -512,40 +520,40 @@ export async function createDurakGame(
        FOR UPDATE`,
       [roomId],
     );
-    if (!roomResult.rows[0]) {
-      throw new DurakStoreError("Комната не найдена.", "ROOM_NOT_FOUND");
-    }
-    if (roomResult.rows[0].game !== "durak") {
-      throw new DurakStoreError(
-        "Комната не относится к игре Дурак.",
-        "INVALID_STATE",
-      );
-    }
-    if (roomResult.rows[0].status !== "ready") {
-      throw new DurakStoreError(
-        "Комната ещё не готова к началу партии.",
-        "ROOM_NOT_READY",
-      );
-    }
-
-    const players = await getRoomPlayersWithClient(client, roomId);
-    validateRoomPlayers(players);
-
-    const existing = await client.query<{ room_id: string }>(
-      "SELECT room_id FROM durak_games WHERE room_id = $1 LIMIT 1",
-      [roomId],
+  if (!roomResult.rows[0]) {
+    throw new DurakStoreError("Комната не найдена.", "ROOM_NOT_FOUND");
+  }
+  if (roomResult.rows[0].game !== "durak") {
+    throw new DurakStoreError(
+      "Комната не относится к игре Дурак.",
+      "INVALID_STATE",
     );
-    if (existing.rows[0]) return { created: false };
+  }
+  if (roomResult.rows[0].status !== "ready") {
+    throw new DurakStoreError(
+      "Комната ещё не готова к началу партии.",
+      "ROOM_NOT_READY",
+    );
+  }
 
-    const initialized = initializeDurakGame(secureRandom);
-    const newVersion = 0;
-    const winnerSeat = initialized.winnerSeat;
-    const winnerUserId =
-      winnerSeat === null
-        ? null
-        : players.find((player) => player.seat === winnerSeat)?.user_id ?? null;
+  const players = await getRoomPlayersWithClient(client, roomId);
+  validateRoomPlayers(players);
 
-    const inserted = await client.query<{ room_id: string }>(
+  const existing = await client.query<{ room_id: string }>(
+    "SELECT room_id FROM durak_games WHERE room_id = $1 LIMIT 1",
+    [roomId],
+  );
+  if (existing.rows[0]) return { created: false };
+
+  const initialized = initializeDurakGame(secureRandom);
+  const newVersion = 0;
+  const winnerSeat = initialized.winnerSeat;
+  const winnerUserId =
+    winnerSeat === null
+      ? null
+      : players.find((player) => player.seat === winnerSeat)?.user_id ?? null;
+
+  const inserted = await client.query<{ room_id: string }>(
       `INSERT INTO durak_games (
          room_id, status, phase, attacker_seat, defender_seat,
          trump_suit, trump_card, deck_cards, table_cards, discard_cards,
@@ -572,26 +580,25 @@ export async function createDurakGame(
         winnerSeat,
         newVersion,
       ],
-    );
-    if (!inserted.rows[0]) return { created: false };
+  );
+  if (!inserted.rows[0]) return { created: false };
 
-    for (const player of players) {
-      await client.query(
-        `INSERT INTO durak_hands (room_id, user_id, seat, cards)
+  for (const player of players) {
+    await client.query(
+      `INSERT INTO durak_hands (room_id, user_id, seat, cards)
          VALUES ($1, $2, $3, $4::jsonb)
          ON CONFLICT (room_id, user_id) DO UPDATE
          SET seat = EXCLUDED.seat, cards = EXCLUDED.cards`,
-        [
-          roomId,
-          player.user_id,
-          player.seat,
-          JSON.stringify(initialized.hands[player.seat as DurakSeat]),
-        ],
-      );
-    }
+      [
+        roomId,
+        player.user_id,
+        player.seat,
+        JSON.stringify(initialized.hands[player.seat as DurakSeat]),
+      ],
+    );
+  }
 
-    return { created: true };
-  });
+  return { created: true };
 }
 
 export async function getDurakGameState(

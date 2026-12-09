@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { cancelQueueEntry, getQueueStatus } from "@/lib/room-store";
-import { createDurakGame, DurakStoreError } from "@/lib/durak-store";
+import { createDurakReadiness, DurakReadinessError } from "@/lib/durak-readiness-store";
+import { cleanupExpiredDurakReadinesses } from "@/lib/durak-readiness-store";
 import { getSessionUserId } from "@/lib/session";
 
 export async function GET(
@@ -13,6 +14,7 @@ export async function GET(
   }
 
   const { id } = await params;
+  await cleanupExpiredDurakReadinesses();
   const entry = await getQueueStatus(id, userId);
 
   if (!entry) {
@@ -21,9 +23,9 @@ export async function GET(
 
   if (entry.status === "matched" && entry.roomId) {
     try {
-      await createDurakGame(entry.roomId);
+      await createDurakReadiness(entry.roomId);
     } catch (error) {
-      if (error instanceof DurakStoreError) {
+      if (error instanceof DurakReadinessError) {
         if (error.code === "INVALID_STATE") {
           return NextResponse.json(
             { error: "Game state is invalid." },

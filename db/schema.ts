@@ -328,3 +328,93 @@ export const durakMoves = pgTable(
     ),
   ],
 );
+
+export const durakReadiness = pgTable(
+  "durak_readiness",
+  {
+    roomId: varchar("room_id", { length: 8 })
+      .primaryKey()
+      .references(() => rooms.id, { onDelete: "cascade" }),
+    status: text("status").notNull().default("waiting"),
+    expiresAt: timestamp("expires_at", {
+      withTimezone: true,
+      mode: "date",
+    }).notNull(),
+    createdAt: timestamp("created_at", {
+      withTimezone: true,
+      mode: "date",
+    })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", {
+      withTimezone: true,
+      mode: "date",
+    })
+      .notNull()
+      .defaultNow(),
+    finishedAt: timestamp("finished_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
+  },
+  (table) => [
+    check(
+      "durak_readiness_status_supported",
+      sql`status IN ('waiting', 'started', 'expired', 'cancelled')`,
+    ),
+    check(
+      "durak_readiness_expiry_supported",
+      sql`expires_at > created_at`,
+    ),
+    index("durak_readiness_status_expires_at_idx").on(
+      table.status,
+      table.expiresAt,
+    ),
+  ],
+);
+
+export const durakReadinessPlayers = pgTable(
+  "durak_readiness_players",
+  {
+    roomId: varchar("room_id", { length: 8 }).notNull(),
+    userId: uuid("user_id").notNull(),
+    seat: integer("seat").notNull(),
+    ready: boolean("ready").notNull().default(false),
+    readyAt: timestamp("ready_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
+    lastSeenAt: timestamp("last_seen_at", {
+      withTimezone: true,
+      mode: "date",
+    })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.roomId, table.userId] }),
+    uniqueIndex("durak_readiness_players_room_seat_unique").on(
+      table.roomId,
+      table.seat,
+    ),
+    foreignKey({
+      columns: [table.roomId],
+      foreignColumns: [durakReadiness.roomId],
+    }).onDelete("cascade"),
+    check(
+      "durak_readiness_players_seat_supported",
+      sql`seat IN (0, 1)`,
+    ),
+    check(
+      "durak_readiness_players_ready_at_supported",
+      sql`(ready = false AND ready_at IS NULL) OR (ready = true AND ready_at IS NOT NULL)`,
+    ),
+    foreignKey({
+      columns: [table.roomId, table.userId],
+      foreignColumns: [roomPlayers.roomId, roomPlayers.userId],
+    }).onDelete("cascade"),
+    index("durak_readiness_players_last_seen_at_idx").on(
+      table.lastSeenAt,
+    ),
+  ],
+);

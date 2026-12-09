@@ -72,7 +72,7 @@ async function getRoomWithClient(client: PoolClient, id: string) {
   return rows[0] ? mapRoom(rows[0]) : null;
 }
 
-async function insertRoom(
+export async function insertRoomWithClient(
   client: PoolClient,
   input: {
     id: string;
@@ -111,7 +111,7 @@ function isUniqueViolation(error: unknown) {
   );
 }
 
-function newRoomCode() {
+export function newRoomCode() {
   return randomUUID().replace(/-/g, "").slice(0, 8).toUpperCase();
 }
 
@@ -124,7 +124,7 @@ export async function createRoom(input: {
     const id = newRoomCode();
     try {
       return await inTransaction(async (client) => {
-        await insertRoom(client, {
+        await insertRoomWithClient(client, {
           id,
           game: input.game,
           private: input.private,
@@ -250,6 +250,9 @@ export async function enqueuePlayer(input: {
   status: "matched";
   queueId: string;
   roomId: string;
+} | {
+  status: "cancelled";
+  queueId: null;
 }> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
@@ -265,6 +268,32 @@ export async function enqueuePlayer(input: {
              AND status = 'queued' AND expires_at <= NOW()`,
           [input.game],
         );
+
+        const activeRoom = await client.query<{ room_id: string }>(
+          `SELECT rp.room_id
+           FROM room_players rp
+           INNER JOIN rooms r ON r.id = rp.room_id
+           WHERE rp.user_id = $1
+             AND r.status = 'ready'
+           LIMIT 1
+           FOR SHARE`,
+          [input.playerId],
+        );
+        if (activeRoom.rows[0]) {
+          await client.query(
+            `UPDATE matchmaking_queue
+             SET status = 'cancelled', updated_at = NOW()
+             WHERE user_id = $1
+               AND game = $2
+               AND mode = '1v1'
+               AND status = 'queued'`,
+            [input.playerId, input.game],
+          );
+          return {
+            status: "cancelled",
+            queueId: null,
+          };
+        }
 
         const existing = await client.query<QueueRow>(
           `SELECT id, status, room_id
@@ -296,14 +325,78 @@ export async function enqueuePlayer(input: {
           const queued = await client.query<{ id: string }>(
             `INSERT INTO matchmaking_queue (game, mode, user_id, status)
              VALUES ($1, '1v1', $2, 'queued')
+             ON CONFLICT DO NOTHING
              RETURNING id`,
             [input.game, input.playerId],
           );
-          return { status: "queued", queueId: queued.rows[0].id };
+          if (queued.rows[0]) {
+            return { status: "queued", queueId: queued.rows[0].id };
+          }
+          const existingAfterInsert = await client.query<{ id: string }>(
+            `SELECT id
+             FROM matchmaking_queue
+             WHERE user_id = $1
+               AND status = 'queued'
+               AND expires_at > NOW()
+             LIMIT 1`,
+            [input.playerId],
+          );
+          if (!existingAfterInsert.rows[0]) {
+            throw new Error("Could not retain player in matchmaking queue.");
+          }
+          return {
+            status: "queued",
+            queueId: existingAfterInsert.rows[0].id,
+          };
+        }
+
+        const candidateActiveRoom = await client.query<{ room_id: string }>(
+          `SELECT rp.room_id
+           FROM room_players rp
+           INNER JOIN rooms r ON r.id = rp.room_id
+           WHERE rp.user_id = $1
+             AND r.status = 'ready'
+           LIMIT 1
+           FOR SHARE`,
+          [candidate.rows[0].user_id],
+        );
+        if (candidateActiveRoom.rows[0]) {
+          await client.query(
+            `UPDATE matchmaking_queue
+             SET status = 'cancelled', updated_at = NOW()
+             WHERE id = $1 AND status = 'queued'`,
+            [candidate.rows[0].id],
+          );
+          const requeued = await client.query<{ id: string }>(
+            `INSERT INTO matchmaking_queue (game, mode, user_id, status)
+             VALUES ($1, '1v1', $2, 'queued')
+             ON CONFLICT DO NOTHING
+             RETURNING id`,
+            [input.game, input.playerId],
+          );
+          if (requeued.rows[0]) {
+            return { status: "queued", queueId: requeued.rows[0].id };
+          }
+          const existingQueued = await client.query<{ id: string }>(
+            `SELECT id
+             FROM matchmaking_queue
+             WHERE user_id = $1
+               AND status = 'queued'
+               AND expires_at > NOW()
+             LIMIT 1`,
+            [input.playerId],
+          );
+          if (!existingQueued.rows[0]) {
+            throw new Error("Could not return player to queue.");
+          }
+          return {
+            status: "queued",
+            queueId: existingQueued.rows[0].id,
+          };
         }
 
         const roomId = newRoomCode();
-        await insertRoom(client, {
+        await insertRoomWithClient(client, {
           id: roomId,
           game: input.game,
           private: false,
@@ -322,9 +415,29 @@ export async function enqueuePlayer(input: {
              game, mode, user_id, status, room_id, updated_at
            )
            VALUES ($1, '1v1', $2, 'matched', $3, NOW())
+           ON CONFLICT DO NOTHING
            RETURNING id`,
           [input.game, input.playerId, roomId],
         );
+        if (!current.rows[0]) {
+          const existing = await client.query<{ id: string }>(
+            `SELECT id
+             FROM matchmaking_queue
+             WHERE user_id = $1
+               AND status = 'matched'
+               AND room_id = $2
+             LIMIT 1`,
+            [input.playerId, roomId],
+          );
+          if (!existing.rows[0]) {
+            throw new Error("Could not register matched player atomically.");
+          }
+          return {
+            status: "matched",
+            queueId: existing.rows[0].id,
+            roomId,
+          };
+        }
 
         return {
           status: "matched",

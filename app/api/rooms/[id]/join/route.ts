@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { joinRoom, RoomJoinError } from "@/lib/room-store";
-import { createDurakGame, DurakStoreError } from "@/lib/durak-store";
+import { createDurakReadiness, DurakReadinessError } from "@/lib/durak-readiness-store";
 import { getSessionUserId } from "@/lib/session";
 
 export async function POST(
@@ -16,7 +16,7 @@ export async function POST(
   try {
     const room = await joinRoom(id, userId);
     if (room.game === "durak" && room.status === "ready") {
-      await createDurakGame(room.id);
+      await createDurakReadiness(room.id);
     }
     return NextResponse.json(room);
   } catch (error) {
@@ -26,14 +26,11 @@ export async function POST(
         { status: error.statusCode },
       );
     }
-    if (error instanceof DurakStoreError) {
+    if (error instanceof DurakReadinessError) {
       if (error.code === "ROOM_NOT_FOUND") {
         return NextResponse.json({ error: "Room not found." }, { status: 404 });
       }
-      if (
-        error.code === "ROOM_NOT_READY" ||
-        error.code === "INVALID_STATE"
-      ) {
+      if (error.code === "INVALID_STATE") {
         return NextResponse.json(
           { error: "Game state is invalid." },
           { status: 409 },

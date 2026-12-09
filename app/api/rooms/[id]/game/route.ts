@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 
-import { createDurakGame, DurakStoreError } from "@/lib/durak-store";
+import { DurakStoreError } from "@/lib/durak-store";
 import {
   getDurakGameState,
   parseDurakStoreAction,
@@ -63,10 +63,6 @@ export async function GET(
         { status: 400 },
       );
     }
-    if (room.status === "ready") {
-      await createDurakGame(room.id);
-    }
-
     const state = await getDurakGameState(room.id, userId);
     return NextResponse.json(state);
   } catch (error) {
@@ -111,10 +107,6 @@ export async function POST(
         { status: 400 },
       );
     }
-    if (room.status === "ready") {
-      await createDurakGame(room.id);
-    }
-
     const state = await performDurakMove(id, userId, action);
     return NextResponse.json(state);
   } catch (error) {
