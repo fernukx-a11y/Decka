@@ -55,6 +55,6 @@ npm.cmd run build
 npm.cmd start
 ```
 
-Vercel задаёт проверку устаревших readiness-сессий через Cron каждую минуту
-(`vercel.json`). Перед развёртыванием задайте в окружении Vercel случайный
-`CRON_SECRET`; запросы без `Authorization: Bearer <CRON_SECRET>` отклоняются.
+Просроченные readiness-сессии очищаются при запросах matchmaking, а истечение
+текущей сессии обрабатывается через readiness API. Для обычной работы не
+требуются Vercel Cron Jobs или переменная `CRON_SECRET`.
