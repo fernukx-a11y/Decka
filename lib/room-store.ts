@@ -43,6 +43,15 @@ type QueueRow = QueryResultRow & {
   room_id: string | null;
 };
 
+type ActiveRoomConflict = {
+  room_id: string;
+  game?: string;
+  room_status?: Room["status"];
+  is_private?: boolean;
+  participant_count?: number;
+  age_seconds?: number;
+};
+
 function mapRoom(row: RoomRow): Room {
   return {
     id: row.id,
@@ -125,7 +134,15 @@ export async function findActiveDurakRoomWithClient(
      INNER JOIN rooms r ON r.id = rp.room_id
      WHERE rp.user_id = $1
        AND r.game = $2
-       AND r.status = 'ready'
+       AND (
+         r.status = 'ready'
+         OR EXISTS (
+           SELECT 1
+           FROM durak_games active_game
+           WHERE active_game.room_id = rp.room_id
+             AND active_game.status = 'playing'
+         )
+       )
        AND ($3::varchar IS NULL OR rp.room_id <> $3)
        AND (
          EXISTS (
@@ -171,23 +188,6 @@ export async function findActiveDurakRoomWithClient(
            FROM durak_games dg
            WHERE dg.room_id = rp.room_id
              AND dg.status = 'playing'
-             AND NOT EXISTS (
-               SELECT 1
-               FROM durak_readiness dr
-               WHERE dr.room_id = rp.room_id
-                 AND dr.status <> 'started'
-             )
-             AND (
-               SELECT COUNT(*)
-               FROM room_players rp2
-               WHERE rp2.room_id = rp.room_id
-                 AND rp2.seat IN (0, 1)
-             ) = 2
-             AND (
-               SELECT COUNT(DISTINCT rp2.user_id)
-               FROM room_players rp2
-               WHERE rp2.room_id = rp.room_id
-             ) = 2
          )
          OR (
            NOT EXISTS (
@@ -233,7 +233,8 @@ export async function findOtherActiveRoomWithClient(
   client: PoolClient,
   userId: string,
   excludeRoomId?: string,
-): Promise<{ room_id: string } | null> {
+  options: { ignoreStaleWaitingDurakRooms?: boolean } = {},
+): Promise<ActiveRoomConflict | null> {
   const activeDurakRoom = await findActiveDurakRoomWithClient(client, {
     userId,
     game: "durak",
@@ -241,20 +242,56 @@ export async function findOtherActiveRoomWithClient(
   });
   if (activeDurakRoom) return activeDurakRoom;
 
-  const { rows } = await client.query<{ room_id: string }>(
-    `SELECT rp.room_id
+  const { rows } = await client.query<ActiveRoomConflict>(
+    `SELECT rp.room_id, r.game, r.status AS room_status, r.is_private,
+            (SELECT COUNT(*)::integer
+             FROM room_players rp2
+             WHERE rp2.room_id = rp.room_id) AS participant_count,
+            GREATEST(
+              0,
+              FLOOR(EXTRACT(EPOCH FROM (NOW() - r.created_at)))::integer
+            ) AS age_seconds
      FROM room_players rp
      INNER JOIN rooms r ON r.id = rp.room_id
      WHERE rp.user_id = $1
        AND ($2::varchar IS NULL OR rp.room_id <> $2)
        AND (
-         r.status = 'waiting'
+         (
+           r.status = 'waiting'
+           AND NOT (
+             $3::boolean
+             AND r.game = 'durak'
+             AND r.is_private
+             AND r.created_at <= NOW() - INTERVAL '60 seconds'
+             AND (
+               SELECT COUNT(*)
+               FROM room_players rp2
+               WHERE rp2.room_id = rp.room_id
+             ) = 1
+             AND NOT EXISTS (
+               SELECT 1
+               FROM durak_readiness dr
+               WHERE dr.room_id = rp.room_id
+                 AND dr.status IN ('waiting', 'started')
+             )
+             AND NOT EXISTS (
+               SELECT 1
+               FROM durak_games dg
+               WHERE dg.room_id = rp.room_id
+                 AND dg.status = 'playing'
+             )
+           )
+         )
          OR (r.status = 'ready' AND r.game <> 'durak')
        )
      ORDER BY r.created_at DESC
      LIMIT 1
      FOR SHARE OF rp, r`,
-    [userId, excludeRoomId ?? null],
+    [
+      userId,
+      excludeRoomId ?? null,
+      options.ignoreStaleWaitingDurakRooms === true,
+    ],
   );
   return rows[0] ?? null;
 }
@@ -425,8 +462,11 @@ export async function getRoomPlayers(roomId: string) {
 export async function joinRoom(roomId: string, userId: string) {
   return inTransactionWithRetry(async (client) => {
     await lockDurakActivityWithClient(client);
-    const roomResult = await client.query<{ status: Room["status"] }>(
-      "SELECT status FROM rooms WHERE id = $1 FOR UPDATE",
+    const roomResult = await client.query<{
+      status: Room["status"];
+      created_by: string;
+    }>(
+      "SELECT status, created_by FROM rooms WHERE id = $1 FOR UPDATE",
       [roomId],
     );
     if (!roomResult.rows[0]) {
@@ -451,6 +491,33 @@ export async function joinRoom(roomId: string, userId: string) {
 
     if (roomResult.rows[0].status !== "waiting") {
       throw new RoomJoinError("This room is no longer accepting players.", 409);
+    }
+
+    const roomCreatorId = roomResult.rows[0].created_by;
+    if (roomCreatorId !== userId) {
+      await client.query(
+        `UPDATE matchmaking_queue
+         SET status = 'expired', updated_at = NOW()
+         WHERE user_id = $1 AND status = 'queued' AND expires_at <= NOW()`,
+        [roomCreatorId],
+      );
+      const creatorQueue = await client.query(
+        `SELECT 1 FROM matchmaking_queue
+         WHERE user_id = $1 AND status = 'queued' AND expires_at > NOW()
+         LIMIT 1`,
+        [roomCreatorId],
+      );
+      const creatorActiveRoom = await findOtherActiveRoomWithClient(
+        client,
+        roomCreatorId,
+        roomId,
+      );
+      if (creatorQueue.rowCount || creatorActiveRoom) {
+        throw new RoomJoinError(
+          "The room creator is already in another active session.",
+          409,
+        );
+      }
     }
 
     await client.query(
@@ -567,11 +634,20 @@ export async function enqueuePlayer(input: {
         const otherActiveRoom = await findOtherActiveRoomWithClient(
           client,
           input.playerId,
+          undefined,
+          { ignoreStaleWaitingDurakRooms: true },
         );
         if (otherActiveRoom) {
           console.info("[matchmaking:enqueue-cancelled]", {
             reason: "other_active_room",
             hasRoomId: false,
+            conflict: {
+              game: otherActiveRoom.game,
+              status: otherActiveRoom.room_status,
+              isPrivate: otherActiveRoom.is_private,
+              participantCount: otherActiveRoom.participant_count,
+              ageSeconds: otherActiveRoom.age_seconds,
+            },
           });
           await client.query(
             `UPDATE matchmaking_queue
@@ -652,11 +728,20 @@ export async function enqueuePlayer(input: {
         const candidateActiveRoom = await findOtherActiveRoomWithClient(
           client,
           candidate.rows[0].user_id,
+          undefined,
+          { ignoreStaleWaitingDurakRooms: true },
         );
         if (candidateActiveRoom) {
           console.info("[matchmaking:candidate-skipped]", {
             reason: "candidate_has_active_room",
             currentPlayerRequeued: true,
+            conflict: {
+              game: candidateActiveRoom.game,
+              status: candidateActiveRoom.room_status,
+              isPrivate: candidateActiveRoom.is_private,
+              participantCount: candidateActiveRoom.participant_count,
+              ageSeconds: candidateActiveRoom.age_seconds,
+            },
           });
           await client.query(
             `UPDATE matchmaking_queue

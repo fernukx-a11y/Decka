@@ -108,6 +108,39 @@ async function createReadyRoom(game = "durak") {
   return { roomId, first, second };
 }
 
+async function assertPlayingGameBlocksMatchmaking(
+  readinessStatus: "expired" | "cancelled",
+  prefix: string,
+) {
+  const room = await createReadyRoom();
+  await createDurakReadiness(room.roomId);
+  assert.equal(
+    (await confirmDurakReady(room.roomId, room.first)).status,
+    "waiting",
+  );
+  assert.equal(
+    (await confirmDurakReady(room.roomId, room.second)).status,
+    "started",
+  );
+  await pool?.query(
+    `UPDATE durak_readiness
+     SET status = $2, updated_at = NOW(), finished_at = NOW()
+     WHERE room_id = $1`,
+    [room.roomId, readinessStatus],
+  );
+
+  const waitingOpponent = await createTestUser(`${prefix}-opponent`);
+  assert.equal(
+    (await enqueuePlayer({ game: "durak", playerId: waitingOpponent })).status,
+    "queued",
+  );
+  const result = await enqueuePlayer({ game: "durak", playerId: room.first });
+  assert.equal(result.status, "cancelled");
+  if (result.status === "cancelled") {
+    assert.equal(result.roomId, room.roomId);
+  }
+}
+
 async function setDeterministicGame(
   roomId: string,
   options: {
@@ -592,79 +625,46 @@ test("stale matched queue history cannot restore an inactive old room", async (t
   assert.equal(state.newRoomId, null);
 });
 
-test("expired readiness on a playing room starts a new room and timer", async (t) => {
+test("expired readiness on a playing room blocks another match", async (t) => {
   if (!dockerAvailable) return t.skip(skipReason);
-  const staleRoom = await createReadyRoom();
-  await createDurakReadiness(staleRoom.roomId);
-  await createDurakGame(staleRoom.roomId);
-  await pool?.query(
-    `UPDATE durak_readiness
-     SET status = 'expired',
-         created_at = NOW() - INTERVAL '31 seconds',
-         expires_at = NOW() - INTERVAL '1 second',
-         finished_at = NOW()
-     WHERE room_id = $1`,
-    [staleRoom.roomId],
-  );
-
-  const firstSearch = await enqueuePlayer({
-    game: "durak",
-    playerId: staleRoom.first,
-  });
-  assert.equal(firstSearch.status, "queued");
-
-  const secondSearch = await enqueuePlayer({
-    game: "durak",
-    playerId: staleRoom.second,
-  });
-  assert.equal(secondSearch.status, "matched");
-  if (secondSearch.status !== "matched") return;
-  assert.notEqual(secondSearch.roomId, staleRoom.roomId);
-
-  await createDurakReadiness(secondSearch.roomId);
-  const newReadiness = await pool?.query<{ status: string; valid_timer: boolean }>(
-    `SELECT status,
-            expires_at > NOW()
-              AND expires_at <= NOW() + INTERVAL '30 seconds' AS valid_timer
-     FROM durak_readiness
-     WHERE room_id = $1`,
-    [secondSearch.roomId],
-  );
-  assert.equal(newReadiness?.rows[0]?.status, "waiting");
-  assert.equal(newReadiness?.rows[0]?.valid_timer, true);
-
-  const firstState = await getDurakReadinessState(
-    secondSearch.roomId,
-    staleRoom.first,
-  );
-  const secondState = await getDurakReadinessState(
-    secondSearch.roomId,
-    staleRoom.second,
-  );
-  assert.equal(firstState.status, "waiting");
-  assert.equal(secondState.status, "waiting");
-  assert.equal(firstState.players.length, 2);
-  assert.equal(secondState.players.length, 2);
-
-  await confirmDurakReady(secondSearch.roomId, staleRoom.first);
-  const stateAfterFirstReady = await getDurakReadinessState(
-    secondSearch.roomId,
-    staleRoom.second,
-  );
-  assert.equal(stateAfterFirstReady.status, "waiting");
-  assert.equal(
-    stateAfterFirstReady.players.find(
-      (player) => player.userId === staleRoom.first,
-    )?.ready,
-    true,
-  );
-  assert.equal(
-    stateAfterFirstReady.players.find(
-      (player) => player.userId === staleRoom.second,
-    )?.ready,
-    false,
-  );
+  await assertPlayingGameBlocksMatchmaking("expired", "expired-playing-room");
 });
+
+test(
+  "readiness timeout does not rematch a player while their game is still playing",
+  async (t) => {
+    if (!dockerAvailable) return t.skip(skipReason);
+    const room = await createReadyRoom();
+    await createDurakReadiness(room.roomId);
+    await confirmDurakReady(room.roomId, room.first);
+    await createDurakGame(room.roomId);
+    await pool?.query(
+      `UPDATE durak_readiness
+       SET created_at = NOW() - INTERVAL '31 seconds',
+           expires_at = NOW() - INTERVAL '1 second'
+       WHERE room_id = $1`,
+      [room.roomId],
+    );
+
+    const opponent = await createTestUser("playing-timeout-opponent");
+    assert.equal(
+      (await enqueuePlayer({ game: "durak", playerId: opponent })).status,
+      "queued",
+    );
+
+    const state = await getDurakReadinessState(room.roomId, room.first);
+    assert.equal(state.status, "expired");
+    assert.equal(state.outcome, "searching");
+    assert.equal(state.newRoomId, null);
+    const matchedEntries = await pool?.query<{ count: number }>(
+      `SELECT COUNT(*)::integer AS count
+       FROM matchmaking_queue
+       WHERE user_id = $1 AND status = 'matched'`,
+      [room.first],
+    );
+    assert.equal(matchedEntries?.rows[0]?.count, 0);
+  },
+);
 
 test("expired readiness cannot be activated after timeout", async (t) => {
   if (!dockerAvailable) return t.skip(skipReason);
@@ -1032,6 +1032,270 @@ test("queue and private-room creation are mutually exclusive", async (t) => {
   );
 });
 
+test("a fresh private room still blocks matchmaking", async (t) => {
+  if (!dockerAvailable) return t.skip(skipReason);
+  const player = await createTestUser("fresh-private-room");
+  await createRoom({ game: "durak", private: true, playerId: player });
+
+  const result = await enqueuePlayer({ game: "durak", playerId: player });
+
+  assert.deepEqual(result, { status: "cancelled", queueId: null });
+});
+
+test("an old private room with two participants is not treated as stale", async (t) => {
+  if (!dockerAvailable) return t.skip(skipReason);
+  const owner = await createTestUser("old-full-private-owner");
+  const room = await createRoom({
+    game: "durak",
+    private: true,
+    playerId: owner,
+  });
+  const secondPlayer = await createTestUser("old-full-private-second");
+  await pool?.query(
+    `INSERT INTO room_players (room_id, user_id, seat)
+     VALUES ($1, $2, 1)`,
+    [room.id, secondPlayer],
+  );
+  await pool?.query(
+    `UPDATE rooms
+     SET created_at = NOW() - INTERVAL '61 seconds'
+     WHERE id = $1`,
+    [room.id],
+  );
+
+  const result = await enqueuePlayer({ game: "durak", playerId: owner });
+
+  assert.deepEqual(result, { status: "cancelled", queueId: null });
+});
+
+test(
+  "stale private room does not block matching and remains joinable afterward",
+  async (t) => {
+    if (!dockerAvailable) return t.skip(skipReason);
+    const owner = await createTestUser("stale-private-owner");
+    const oldRoom = await createRoom({
+      game: "durak",
+      private: true,
+      playerId: owner,
+    });
+    await pool?.query(
+      `UPDATE rooms
+       SET created_at = NOW() - INTERVAL '61 seconds'
+       WHERE id = $1`,
+      [oldRoom.id],
+    );
+    const opponent = await createTestUser("stale-private-opponent");
+    const queued = await enqueuePlayer({ game: "durak", playerId: opponent });
+    assert.equal(queued.status, "queued");
+
+    const matched = await enqueuePlayer({ game: "durak", playerId: owner });
+    assert.equal(matched.status, "matched");
+    if (matched.status !== "matched") return;
+    assert.notEqual(matched.roomId, oldRoom.id);
+
+    await createDurakReadiness(matched.roomId);
+    const invitedFriend = await createTestUser("stale-private-friend");
+    await assert.rejects(
+      joinRoom(oldRoom.id, invitedFriend),
+      (error: unknown) =>
+        error instanceof RoomJoinError && error.statusCode === 409,
+    );
+
+    await pool?.query(
+      `UPDATE durak_readiness
+       SET status = 'expired',
+           created_at = NOW() - INTERVAL '31 seconds',
+           expires_at = NOW() - INTERVAL '1 second',
+           updated_at = NOW(),
+           finished_at = NOW()
+       WHERE room_id = $1`,
+      [matched.roomId],
+    );
+    const restoredInvite = await joinRoom(oldRoom.id, invitedFriend);
+    assert.equal(restoredInvite.status, "ready");
+    assert.deepEqual(
+      restoredInvite.playerIds.sort(),
+      [owner, invitedFriend].sort(),
+    );
+  },
+);
+
+test(
+  "a stale private-room owner remains eligible as a matchmaking candidate",
+  async (t) => {
+    if (!dockerAvailable) return t.skip(skipReason);
+    const owner = await createTestUser("stale-candidate-owner");
+    const oldRoom = await createRoom({
+      game: "durak",
+      private: true,
+      playerId: owner,
+    });
+    await pool?.query(
+      `UPDATE rooms
+       SET created_at = NOW() - INTERVAL '61 seconds'
+       WHERE id = $1`,
+      [oldRoom.id],
+    );
+
+    const queued = await enqueuePlayer({ game: "durak", playerId: owner });
+    assert.equal(queued.status, "queued");
+    const opponent = await createTestUser("stale-candidate-opponent");
+    const matched = await enqueuePlayer({ game: "durak", playerId: opponent });
+
+    assert.equal(matched.status, "matched");
+    if (matched.status !== "matched") return;
+    assert.notEqual(matched.roomId, oldRoom.id);
+    const players = await pool?.query<{ user_id: string }>(
+      `SELECT user_id::text AS user_id
+       FROM room_players
+       WHERE room_id = $1
+       ORDER BY seat`,
+      [matched.roomId],
+    );
+    assert.deepEqual(
+      players?.rows.map((player) => player.user_id).sort(),
+      [owner, opponent].sort(),
+    );
+  },
+);
+
+test(
+  "readiness timeout rematches a ready owner despite an old private room",
+  async (t) => {
+    if (!dockerAvailable) return t.skip(skipReason);
+    const owner = await createTestUser("timeout-private-owner");
+    const stalePrivateRoom = await createRoom({
+      game: "durak",
+      private: true,
+      playerId: owner,
+    });
+    await pool?.query(
+      `UPDATE rooms
+       SET created_at = NOW() - INTERVAL '61 seconds'
+       WHERE id = $1`,
+      [stalePrivateRoom.id],
+    );
+
+    const oldOpponent = await createTestUser("timeout-private-old-opponent");
+    const readinessRoomId =
+      `R${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+    await pool?.query(
+      `INSERT INTO rooms (id, game, mode, is_private, status, created_by)
+       VALUES ($1, 'durak', '1v1', true, 'ready', $2)`,
+      [readinessRoomId, owner],
+    );
+    await pool?.query(
+      `INSERT INTO room_players (room_id, user_id, seat)
+       VALUES ($1, $2, 0), ($1, $3, 1)`,
+      [readinessRoomId, owner, oldOpponent],
+    );
+    await createDurakReadiness(readinessRoomId);
+    assert.equal(
+      (await confirmDurakReady(readinessRoomId, owner)).status,
+      "waiting",
+    );
+    await pool?.query(
+      `UPDATE durak_readiness
+       SET created_at = NOW() - INTERVAL '31 seconds',
+           expires_at = NOW() - INTERVAL '1 second'
+       WHERE room_id = $1`,
+      [readinessRoomId],
+    );
+
+    const newOpponent = await createTestUser("timeout-private-new-opponent");
+    assert.equal(
+      (await enqueuePlayer({ game: "durak", playerId: newOpponent })).status,
+      "queued",
+    );
+    const state = await getDurakReadinessState(readinessRoomId, owner);
+    assert.equal(state.status, "expired");
+    assert.equal(state.outcome, "matched");
+    assert.ok(state.newRoomId);
+    if (!state.newRoomId) return;
+    assert.notEqual(state.newRoomId, stalePrivateRoom.id);
+
+    const newRoomPlayers = await pool?.query<{ user_id: string }>(
+      `SELECT user_id::text AS user_id
+       FROM room_players
+       WHERE room_id = $1`,
+      [state.newRoomId],
+    );
+    assert.deepEqual(
+      newRoomPlayers?.rows.map((player) => player.user_id).sort(),
+      [owner, newOpponent].sort(),
+    );
+  },
+);
+
+test(
+  "playing game with cancelled readiness cannot start another match",
+  async (t) => {
+    if (!dockerAvailable) return t.skip(skipReason);
+    await assertPlayingGameBlocksMatchmaking(
+      "cancelled",
+      "playing-cancelled-readiness",
+    );
+  },
+);
+
+test(
+  "parallel stale-room join and matchmaking resolve to one active state",
+  async (t) => {
+    if (!dockerAvailable) return t.skip(skipReason);
+    const owner = await createTestUser("parallel-stale-owner");
+    const room = await createRoom({
+      game: "durak",
+      private: true,
+      playerId: owner,
+    });
+    await pool?.query(
+      `UPDATE rooms
+       SET created_at = NOW() - INTERVAL '61 seconds'
+       WHERE id = $1`,
+      [room.id],
+    );
+    const invitee = await createTestUser("parallel-stale-invitee");
+    const [searchResult, joinResult] = await Promise.allSettled([
+      enqueuePlayer({ game: "durak", playerId: owner }),
+      joinRoom(room.id, invitee),
+    ]);
+
+    assert.equal(searchResult.status, "fulfilled");
+    if (searchResult.status !== "fulfilled") return;
+    const roomState = await pool?.query<{
+      status: string;
+      player_count: number;
+    }>(
+      `SELECT r.status, COUNT(rp.user_id)::integer AS player_count
+       FROM rooms r
+       LEFT JOIN room_players rp ON rp.room_id = r.id
+       WHERE r.id = $1
+       GROUP BY r.id`,
+      [room.id],
+    );
+    const queueState = await pool?.query<{ count: number }>(
+      `SELECT COUNT(*)::integer AS count
+       FROM matchmaking_queue
+       WHERE user_id = $1 AND status = 'queued' AND expires_at > NOW()`,
+      [owner],
+    );
+
+    if (joinResult.status === "fulfilled") {
+      assert.equal(joinResult.value.status, "ready");
+      assert.equal(roomState?.rows[0]?.player_count, 2);
+      assert.equal(searchResult.value.status, "cancelled");
+      assert.equal(queueState?.rows[0]?.count, 0);
+    } else {
+      assert.ok(joinResult.reason instanceof RoomJoinError);
+      assert.equal(joinResult.reason.statusCode, 409);
+      assert.equal(roomState?.rows[0]?.status, "waiting");
+      assert.equal(roomState?.rows[0]?.player_count, 1);
+      assert.equal(searchResult.value.status, "queued");
+      assert.equal(queueState?.rows[0]?.count, 1);
+    }
+  },
+);
+
 test("parallel private-room and matchmaking requests cannot both activate", async (t) => {
   if (!dockerAvailable) return t.skip(skipReason);
   const player = await createTestUser("parallel-room-activity");
@@ -1208,7 +1472,7 @@ test("readiness with mismatched user seats is not restored", async (t) => {
   assert.equal(readiness?.rows[0]?.status, "expired");
 });
 
-test("playing room with one participant does not restore the old room", async (t) => {
+test("playing room with one participant still blocks another match", async (t) => {
   if (!dockerAvailable) return t.skip(skipReason);
   const staleRoom = await createReadyRoom();
   await createDurakGame(staleRoom.roomId);
@@ -1222,9 +1486,9 @@ test("playing room with one participant does not restore the old room", async (t
     playerId: staleRoom.first,
   });
 
-  assert.equal(result.status, "queued");
-  if (result.status === "queued") {
-    assert.equal(typeof result.queueId, "string");
+  assert.equal(result.status, "cancelled");
+  if (result.status === "cancelled") {
+    assert.equal(result.roomId, staleRoom.roomId);
   }
 });
 

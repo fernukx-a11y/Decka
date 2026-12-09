@@ -368,11 +368,7 @@ export async function cleanupExpiredDurakReadinesses(): Promise<number> {
       if (readyCount === 1) {
         const readyPlayer = players.find((player) => player.ready);
         if (readyPlayer) {
-          await matchReadyPlayerWithClient(
-            client,
-            readyPlayer.user_id,
-            row.room_id,
-          );
+          await matchReadyPlayerWithClient(client, readyPlayer.user_id);
         }
       }
     }
@@ -384,7 +380,6 @@ export async function cleanupExpiredDurakReadinesses(): Promise<number> {
 async function matchReadyPlayerWithClient(
   client: PoolClient,
   readyUserId: string,
-  oldRoomId: string,
 ): Promise<string | null> {
   await client.query(
     `UPDATE matchmaking_queue
@@ -413,7 +408,8 @@ async function matchReadyPlayerWithClient(
   const activeReadyRoom = await findOtherActiveRoomWithClient(
     client,
     readyUserId,
-    oldRoomId,
+    undefined,
+    { ignoreStaleWaitingDurakRooms: true },
   );
   if (activeReadyRoom) {
     await client.query(
@@ -465,6 +461,8 @@ async function matchReadyPlayerWithClient(
   const candidateActiveRoom = await findOtherActiveRoomWithClient(
     client,
     candidate.rows[0].user_id,
+    undefined,
+    { ignoreStaleWaitingDurakRooms: true },
   );
   if (candidateActiveRoom) {
     await client.query(
@@ -544,12 +542,10 @@ async function reconcileReadinessWithClient(
       if (readyCount === 1) {
         const readyPlayer = players.find((player) => player.ready);
         if (readyPlayer) {
-          newRoomId =
-            await matchReadyPlayerWithClient(
-              client,
-              readyPlayer.user_id,
-              roomId,
-            );
+          newRoomId = await matchReadyPlayerWithClient(
+            client,
+            readyPlayer.user_id,
+          );
         }
       }
 
