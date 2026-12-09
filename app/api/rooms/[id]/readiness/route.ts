@@ -55,12 +55,30 @@ export async function getReadinessResponse(
   userId: string | null,
   roomId: string,
   dependencies = readinessApiDependencies,
+  logMatchmakingVerificationFailure = false,
 ) {
   if (!userId) {
     return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
   }
   try {
-    return NextResponse.json(await dependencies.getState(roomId, userId));
+    const state = await dependencies.getState(roomId, userId);
+    if (
+      logMatchmakingVerificationFailure &&
+      !hasValidMatchmakingReadinessState(state, roomId)
+    ) {
+      const users = new Set(state.players.map((player) => player.userId));
+      const seats = new Set(state.players.map((player) => player.seat));
+      console.warn("[readiness:matchmaking-verification]", {
+        roomIdMatches: state.roomId === roomId,
+        status: state.status,
+        remainingSeconds: state.remainingSeconds,
+        playerCount: state.players.length,
+        distinctUserCount: users.size,
+        distinctSeatCount: seats.size,
+        seats: state.players.map((player) => player.seat),
+      });
+    }
+    return NextResponse.json(state);
   } catch (error) {
     if (error instanceof DurakReadinessError) {
       return readinessErrorResponse(error);
@@ -71,6 +89,26 @@ export async function getReadinessResponse(
       { status: 503 },
     );
   }
+}
+
+function hasValidMatchmakingReadinessState(
+  state: DurakReadinessPublicState,
+  roomId: string,
+) {
+  const users = new Set(state.players.map((player) => player.userId));
+  const seats = new Set(state.players.map((player) => player.seat));
+  const active =
+    state.status === "started" ||
+    (state.status === "waiting" && state.remainingSeconds > 0);
+
+  return (
+    state.roomId === roomId &&
+    active &&
+    state.players.length === 2 &&
+    users.size === 2 &&
+    seats.size === 2 &&
+    state.players.every((player) => player.seat === 0 || player.seat === 1)
+  );
 }
 
 export async function postReadinessResponse(
@@ -119,7 +157,7 @@ export function logReadinessError(stage: "get" | "post", error: unknown) {
 }
 
 export async function GET(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
   const userId = await getSessionUserId();
@@ -128,7 +166,12 @@ export async function GET(
   }
 
   const { id } = await params;
-  return getReadinessResponse(userId, id);
+  return getReadinessResponse(
+    userId,
+    id,
+    readinessApiDependencies,
+    request.headers.get("x-matchmaking-room-verification") === "1",
+  );
 }
 
 export async function POST(

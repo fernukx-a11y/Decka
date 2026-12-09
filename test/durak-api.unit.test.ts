@@ -119,6 +119,58 @@ test("readiness PostgreSQL error logging is structured", () => {
   });
 });
 
+test("matchmaking readiness diagnostics distinguish timeout from participant count", async () => {
+  const warnings: unknown[][] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args);
+  };
+  try {
+    const response = await getReadinessResponse(
+      "viewer",
+      "ROOM123",
+      {
+        getState: async () => ({
+          roomId: "ROOM123",
+          status: "expired",
+          expiresAt: new Date().toISOString(),
+          remainingSeconds: 0,
+          started: false,
+          outcome: "left",
+          newRoomId: null,
+          players: [
+            { userId: "private-user-1", seat: 0, ready: true, lastSeenAt: "" },
+            { userId: "private-user-2", seat: 1, ready: false, lastSeenAt: "" },
+          ],
+        }),
+        confirmReady: async () => {
+          throw new Error("not used");
+        },
+      },
+      true,
+    );
+
+    assert.equal(response.status, 200);
+  } finally {
+    console.warn = originalWarn;
+  }
+
+  assert.deepEqual(warnings, [
+    [
+      "[readiness:matchmaking-verification]",
+      {
+        roomIdMatches: true,
+        status: "expired",
+        remainingSeconds: 0,
+        playerCount: 2,
+        distinctUserCount: 2,
+        distinctSeatCount: 2,
+        seats: [0, 1],
+      },
+    ],
+  ]);
+});
+
 test("unauthenticated readiness API requests do not invoke store operations", async () => {
   let calls = 0;
   const dependencies = {

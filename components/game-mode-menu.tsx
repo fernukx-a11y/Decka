@@ -56,6 +56,7 @@ async function verifyMatchmakingRoom(roomId: string) {
   const response = await fetch(`/api/rooms/${roomId}/readiness`, {
     credentials: "same-origin",
     cache: "no-store",
+    headers: { "x-matchmaking-room-verification": "1" },
   });
   if (!response.ok) {
     throw new Error(

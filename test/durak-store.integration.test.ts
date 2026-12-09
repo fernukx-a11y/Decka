@@ -12,6 +12,7 @@ import {
   getReadinessResponse,
   postReadinessResponse,
 } from "@/app/api/rooms/[id]/readiness/route";
+import { hasConfirmedReadinessParticipants } from "@/components/game-mode-menu";
 import { closeDatabasePool } from "@/lib/db";
 import {
   createDurakGame,
@@ -1270,16 +1271,45 @@ test("parallel matchmaking does not create multiple rooms for one player", async
   ]);
   const matched = results.filter((result) => result.status === "matched");
   assert.equal(matched.length, 1);
+  const match = matched[0];
+  assert.ok(match && match.status === "matched");
 
-  const roomCount = await pool?.query(
-    `SELECT COUNT(*)::integer AS count
+  await createDurakReadiness(match.roomId);
+
+  const players = await pool?.query<{
+    user_id: string;
+    seat: number;
+    readiness_user_id: string | null;
+    readiness_seat: number | null;
+  }>(
+    `SELECT rp.user_id::text AS user_id, rp.seat,
+            drp.user_id::text AS readiness_user_id, drp.seat AS readiness_seat
      FROM room_players rp
-     INNER JOIN rooms r ON r.id = rp.room_id
-     WHERE rp.user_id = ANY($1::uuid[])
-       AND r.status = 'ready'`,
-    [[first, second]],
+     LEFT JOIN durak_readiness_players drp
+       ON drp.room_id = rp.room_id
+      AND drp.user_id = rp.user_id
+      AND drp.seat = rp.seat
+     WHERE rp.room_id = $1
+     ORDER BY rp.seat`,
+    [match.roomId],
   );
-  assert.equal(roomCount?.rows[0]?.count, 2);
+  assert.equal(players?.rows.length, 2);
+  assert.deepEqual(
+    players?.rows.map((player) => player.user_id).sort(),
+    [first, second].sort(),
+  );
+  assert.deepEqual(
+    players?.rows.map((player) => player.seat).sort(),
+    [0, 1],
+  );
+  assert.equal(
+    players?.rows.every(
+      (player) =>
+        player.user_id === player.readiness_user_id &&
+        player.seat === player.readiness_seat,
+    ),
+    true,
+  );
 
   const matchedQueueCount = await pool?.query(
     `SELECT COUNT(*)::integer AS count
@@ -1289,4 +1319,18 @@ test("parallel matchmaking does not create multiple rooms for one player", async
     [[first, second]],
   );
   assert.equal(matchedQueueCount?.rows[0]?.count, 2);
+
+  for (const userId of [first, second]) {
+    const response = await getReadinessResponse(userId, match.roomId);
+    assert.equal(response.status, 200);
+    const state = await response.json();
+    assert.equal(
+      hasConfirmedReadinessParticipants(state, match.roomId),
+      true,
+    );
+    assert.deepEqual(
+      state.players.map((player: { userId: string }) => player.userId).sort(),
+      [first, second].sort(),
+    );
+  }
 });
